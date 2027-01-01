@@ -127,7 +127,9 @@
       <h3 class="option-title chat-title">云端对话</h3>
       <div class="set-card">
         <label class="option-row">对话模型<select id="choice"><option value="deepseek-flash">DeepSeek V4.1 Flash</option><option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option></select></label>
-        <label id="keyRow"><span class="key-head"><span id="keyLabel">DeepSeek API Key</span><em id="keyBadge" class="key-badge">未配置</em></span><input type="password" id="key" autocomplete="off" placeholder="粘贴密钥，点完成自动加密保存"></label>
+        <label id="keyRow"><span class="key-head"><span id="keyLabel">DeepSeek API Key</span><em id="keyBadge" class="key-badge">未配置</em></span><input type="password" id="key" autocomplete="off" placeholder="粘贴密钥，保存后由系统安全密钥库保护"></label>
+        <p id="keyStorageStatus" class="set-note" role="status" aria-live="polite">正在检测系统安全密钥库…</p>
+        <p id="keyStorageFallback" class="set-note" hidden>当前页面会话内输入只保留在内存中，不会写入文件；也可配置环境变量。</p>
         <p id="info"><a id="keyLink" href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">前往 DeepSeek 获取密钥 ↗</a></p>
       </div>
       <h3 class="option-title voice-title">本机朗读</h3>

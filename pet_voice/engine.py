@@ -24,6 +24,14 @@ from urllib.parse import urlsplit
 from .characters import CHARACTERS, get_character
 from .compact_model import cleanup_compact_safetensors, expand_compact_safetensors
 from .engine_types import Clip, DEFAULT_STEPS, ROOT, Interrupted, STEPS, canonical_pcm16_wav
+from .runtime_paths import (
+    RuntimeSession,
+    build_child_environment,
+    configured_decoder_math,
+    create_runtime_session,
+    runtime_revision,
+    select_runtime_binary,
+)
 
 LOG = logging.getLogger(__name__)
 RUNTIME = ROOT / "pet_voice" / "rust_runtime"
@@ -45,8 +53,8 @@ def _configured_backend() -> str:
 
 
 def _configured_decoder_math() -> str:
-    default = "fp16_acc32" if os.name == "nt" else "auto"
-    return os.environ.get("IRODORI_DECODER_MATH", default).strip() or default
+    system = "windows" if os.name == "nt" else "linux"
+    return configured_decoder_math(system=system)
 
 
 VULKAN_AMPLE_MIB = 6000
@@ -61,19 +69,7 @@ def _configured_device(backend: str) -> str | None:
     return None
 
 
-def _engine_env(binary: Path) -> dict[str, str]:
-    """Let the engine find the libraries that ship next to it."""
-    env = os.environ.copy()
-    env["PATH"] = str(binary.parent) + os.pathsep + env.get("PATH", "")
-    if os.name != "nt":
-        existing_ld = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = (
-            f"{binary.parent}{os.pathsep}{existing_ld}" if existing_ld else str(binary.parent)
-        )
-    return env
-
-
-def _pick_vulkan_device(binary: Path) -> str | None:
+def _pick_vulkan_device(binary: Path, *, env: dict[str, str]) -> str | None:
     """Choose a GPU for Linux: the first with ample memory, otherwise the largest.
 
     The engine itself always defaults to device 0, which may be a small laptop GPU.
@@ -82,7 +78,7 @@ def _pick_vulkan_device(binary: Path) -> str | None:
         result = subprocess.run(
             [str(binary), "--backend", "vulkan", "devices"],
             capture_output=True, encoding="utf-8", timeout=15, check=True,
-            env=_engine_env(binary),
+            cwd=ROOT, env=env,
         )
         devices = json.loads(result.stdout)["vulkan"]
         sizes = {}
@@ -104,7 +100,7 @@ def _configured_budget_mib() -> str | None:
     return raw or None
 
 
-BINARY = _binary_path()
+BINARY = select_runtime_binary()
 REFERENCE = CHARACTERS["fubuki"].voice_reference
 MIO_REFERENCE = CHARACTERS["mio"].voice_reference
 VOICE_PROFILES = {
@@ -133,9 +129,52 @@ _PREFETCH_INFLIGHT: set[str] = set()
 _PREFETCH_LAST: dict[str, float] = {}
 _PROCESS_JOB_LOCK = threading.Lock()
 _PROCESS_JOB_HANDLE = None
+_DEFAULT_LINUX_TILE = "1024"
+_MAX_TILE = 65536
 _PRCTL_LOCK = threading.Lock()
 _LIBC_PRCTL = None
 _PR_SET_PDEATHSIG = 1
+_SPAWN_LOCK = threading.Lock()
+_SPAWN_QUEUE: queue.SimpleQueue | None = None
+_SPAWN_THREAD: threading.Thread | None = None
+
+
+class RuntimeBinaryMissingError(FileNotFoundError):
+    """The selected platform runtime executable does not exist."""
+
+
+class RuntimeDynamicLibraryError(RuntimeError):
+    """The runtime exited because a required shared library could not load."""
+
+
+class RuntimeCudaInitializationError(RuntimeError):
+    """The runtime exited while initializing a requested GPU backend."""
+
+
+class RuntimeAPIIncompatibleError(RuntimeError):
+    """The local process does not expose the expected Irodori HTTP contract."""
+
+
+class RuntimeStartupError(RuntimeError):
+    """The runtime process exited before reporting a diagnosable ready state."""
+
+
+def _startup_failure_message(log_text: str, log_path: Path, returncode: int | None):
+    lower = log_text.lower()
+    suffix = f"exit={returncode}; log={log_path}"
+    if any(token in lower for token in (
+        "cannot open shared object file", "error while loading shared libraries",
+        "unable to dynamically load", "could not load shared library", "libcublas.so",
+        "libcublaslt.so", "libnvrtc.so", "libvulkan.so",
+    )):
+        return RuntimeDynamicLibraryError, f"Irodori runtime could not load a required library ({suffix})"
+    if any(token in lower for token in (
+        "cuda driver unavailable", "cuda_error", "cuda unavailable", "no cuda-capable device",
+        "no cuda device", "failed to initialize cuda", "cuda initialization failed",
+    )):
+        return RuntimeCudaInitializationError, f"Irodori GPU initialization failed ({suffix})"
+    detail = "\n".join(log_text.splitlines()[-24:]) or "(runtime log is empty)"
+    return RuntimeStartupError, f"Irodori exited during startup ({suffix})\n{detail}"
 
 
 def _ensure_process_job_handle():
@@ -249,32 +288,101 @@ def _get_libc_prctl():
     return _LIBC_PRCTL
 
 
-def _make_pdeathsig_preexec():
-    """Build a Linux preexec_fn that kills the child if the parent thread/process exits.
+def _configured_tile(*, system: str | None = None) -> str | None:
+    """Select a validated tile override, with a conservative Linux default."""
+    plat = sys.platform if system is None else system
+    default = _DEFAULT_LINUX_TILE if plat.startswith("linux") else None
+    text = os.environ.get("IRODORI_TILE", "").strip()
+    if not text:
+        return default
+    if text.isascii() and text.isdigit():
+        digits = text.lstrip("0") or "0"
+        if len(digits) <= len(str(_MAX_TILE)) and int(digits) <= _MAX_TILE:
+            return digits
+    LOG.warning(
+        "Invalid IRODORI_TILE; expected a decimal integer from 0 to %d; using platform default",
+        _MAX_TILE,
+    )
+    return default
 
-    On Linux, PR_SET_PDEATHSIG fires when the calling OS thread terminates, not only
-    when the entire process exits. Callers (e.g. Voice._ensure_started) must run on
-    a thread that outlives the child process, such as Desktop.worker.
-    """
-    if os.name == "nt" or not sys.platform.startswith("linux"):
-        return None
-    prctl = _get_libc_prctl()
-    parent_pid = os.getpid()
-    parent_tid = threading.get_native_id()
-    parent_proc_dir = f"/proc/{parent_pid}"
-    parent_task_dir = f"/proc/{parent_pid}/task/{parent_tid}"
-    pdeathsig = _PR_SET_PDEATHSIG
+
+def _make_pdeathsig_preexec(*, prctl, parent_pid: int, parent_tid: int):
+    """Set child death signal and reject a parent/spawn thread that already exited."""
     sigkill = int(signal.SIGKILL)
+    parent_task_dir = f"/proc/{parent_pid}/task/{parent_tid}"
 
     def _preexec() -> None:
-        if prctl(pdeathsig, sigkill, 0, 0, 0) != 0:
-            os._exit(1)
-        if os.getppid() != parent_pid or (
-            os.path.isdir(parent_proc_dir) and not os.path.exists(parent_task_dir)
+        if (
+            prctl(_PR_SET_PDEATHSIG, sigkill, 0, 0, 0) != 0
+            or os.getppid() != parent_pid
+            or not os.path.exists(parent_task_dir)
         ):
             os._exit(1)
 
     return _preexec
+
+
+def _spawn_worker_loop(jobs: queue.SimpleQueue) -> None:
+    """Keep the thread that forks Irodori alive for the lifetime of this process."""
+    while True:
+        fn, args, kwargs, done, box = jobs.get()
+        try:
+            box.append(fn(*args, **kwargs))
+        except BaseException as exc:
+            box.append(exc)
+        finally:
+            done.set()
+            del fn, args, kwargs, done, box
+
+
+def _ensure_spawn_thread() -> queue.SimpleQueue:
+    global _SPAWN_QUEUE, _SPAWN_THREAD
+    with _SPAWN_LOCK:
+        if _SPAWN_THREAD is None or not _SPAWN_THREAD.is_alive():
+            jobs: queue.SimpleQueue = queue.SimpleQueue()
+            thread = threading.Thread(
+                target=_spawn_worker_loop,
+                args=(jobs,),
+                name="irodori-pdeathsig-spawn",
+                daemon=True,
+            )
+            thread.start()
+            _SPAWN_QUEUE = jobs
+            _SPAWN_THREAD = thread
+        return _SPAWN_QUEUE
+
+
+def _spawn_on_persistent_thread(fn, *args, **kwargs):
+    jobs = _ensure_spawn_thread()
+    done = threading.Event()
+    box: list = []
+    jobs.put((fn, args, kwargs, done, box))
+    # Do not abandon a Popen that may still create a child after a caller timeout.
+    done.wait()
+    result = box[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def _popen_on_spawn_thread(args, popen_kwargs):
+    # This function runs on the persistent thread, so parent_tid is the long-lived
+    # thread to which Linux binds PR_SET_PDEATHSIG.
+    prctl = _get_libc_prctl()
+    kwargs = dict(popen_kwargs)
+    kwargs["preexec_fn"] = _make_pdeathsig_preexec(
+        prctl=prctl,
+        parent_pid=os.getpid(),
+        parent_tid=threading.get_native_id(),
+    )
+    return subprocess.Popen(args, **kwargs)
+
+
+def _popen_engine_process(args, *, system: str | None = None, **popen_kwargs):
+    plat = sys.platform if system is None else system
+    if not plat.startswith("linux"):
+        return subprocess.Popen(args, **popen_kwargs)
+    return _spawn_on_persistent_thread(_popen_on_spawn_thread, args, popen_kwargs)
 
 
 def _is_port_listening(port: int, timeout: float = PORT_PROBE_TIMEOUT_S) -> bool:
@@ -358,7 +466,7 @@ class Voice:
             raise ValueError(f"Unsupported voice character: {character!r}")
         profile = VOICE_PROFILES[character]
         expand_compact_safetensors(profile["model"])
-        binary = _binary_path()
+        binary = select_runtime_binary()
         for path in (binary, profile["config"], profile["reference"], profile["model"],
                      ROOT / "models/DACVAE/weights.pth"):
             if not path.is_file():
@@ -368,9 +476,8 @@ class Voice:
         self._backend = _configured_backend()
         self._decoder_math = _configured_decoder_math()
         self._device = _configured_device(self._backend)
-        if self._device is None and self._backend == "vulkan" and os.name != "nt":
-            self._device = _pick_vulkan_device(binary)
         self._budget_mib = _configured_budget_mib()
+        self._tile = _configured_tile() if self._backend == "cuda" else None
         self.cuda = self._backend == "cuda"
         self.accelerator = True
         self._config = profile["config"]
@@ -386,10 +493,13 @@ class Voice:
         self._log = None
         self.info = {
             "engine": "Rust RSVK",
-            "engine_revision": _rust_build(),
+            "engine_revision": runtime_revision(
+                binary, backend=self._backend, dtype="bf16-requested", codec_math=self._decoder_math,
+            ),
             "backend": self._backend,
             "precision": "bf16",
             "codec_math": self._decoder_math,
+            "tile_requested": self._tile,
             "character": character,
             "adapter": profile["adapter"],
             "reference": str(self._reference.relative_to(ROOT)),
@@ -415,119 +525,164 @@ class Voice:
             return response.read(), dict(response.headers)
 
     def _log_tail(self) -> str:
-        path = ROOT / "outputs" / "rust_tts_server.log"
+        session = getattr(self, "_session", None)
+        path = session.log if session is not None else ROOT / ".cache" / "irodori" / "startup.log"
         try:
             return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-24:])
         except OSError:
             return "(Rust server log is unavailable)"
 
     def _ensure_started(self):
-        """Start the Rust server if needed.
-
-        On Linux, PR_SET_PDEATHSIG ties the child process to the calling OS thread,
-        so call this from a long-lived worker thread (such as Desktop.worker).
-        """
+        """Start the Rust server with isolated state and the configured GPU backend."""
         if self._process and self._process.poll() is None:
+            if getattr(self, "info", {}).get("status") == "stopping":
+                raise RuntimeStartupError(
+                    f"Previous Irodori child pid={self._process.pid} is still running after "
+                    "stop timeout; refusing to reuse it"
+                )
             return
         self._process = None
-        # The expanded weights may have been cleaned up since this Voice was created.
         if getattr(self, "_model", None) is not None:
             expand_compact_safetensors(self._model)
-        binary = getattr(self, "_binary", None) or _binary_path()
+        binary = getattr(self, "_binary", None) or select_runtime_binary()
         if not binary.is_file():
-            raise FileNotFoundError(f"Rust engine executable is missing: {binary}")
+            raise RuntimeBinaryMissingError(f"Rust engine executable is missing: {binary}")
         backend = getattr(self, "_backend", None) or _configured_backend()
         decoder_math = getattr(self, "_decoder_math", None) or _configured_decoder_math()
         device = self._device if hasattr(self, "_device") else _configured_device(backend)
         budget_mib = self._budget_mib if hasattr(self, "_budget_mib") else _configured_budget_mib()
-        preexec_fn = _make_pdeathsig_preexec()
+        tile = None
+        if backend == "cuda":
+            tile = self._tile if hasattr(self, "_tile") else _configured_tile()
+        self.info["tile_requested"] = tile
+        self._session = create_runtime_session(root=ROOT)
+        log_path = self._session.log
+        env = build_child_environment(
+            binary, decoder_math=decoder_math, session=self._session, system=sys.platform,
+        )
+        if device is None and backend == "vulkan" and sys.platform.startswith("linux"):
+            device = _pick_vulkan_device(binary, env=env)
         port = self._free_port()
+        self._log = log_path.open("ab", buffering=0)
         self._port = port
         self._base = f"http://127.0.0.1:{port}"
-        log_path = ROOT / "outputs" / "rust_tts_server.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._log = log_path.open("ab", buffering=0)
-        env = _engine_env(binary)
-        env["HF_HUB_OFFLINE"] = "1"
-        env["TRANSFORMERS_OFFLINE"] = "1"
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         args = [
             str(binary), "--config", str(self._config),
             "--backend", backend, "--dtype", "bf16", "--decoder-math", decoder_math,
         ]
+        if tile is not None:
+            args.extend(["--tile", tile])
         if device is not None:
             args.extend(["--device", device])
         if budget_mib is not None:
             args.extend(["--budget-mib", budget_mib])
         args.extend(["serve", "--bind", f"127.0.0.1:{port}"])
         try:
-            self._process = subprocess.Popen(
+            self._process = _popen_engine_process(
                 args, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                stdout=self._log, stderr=subprocess.STDOUT,
-                creationflags=flags, close_fds=True, preexec_fn=preexec_fn,
+                stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True,
             )
             _assign_to_kill_on_close_job(self._process)
-        except OSError:
-            self._log.close()
-            self._log = None
-            raise
+        except BaseException as exc:
+            self._close_log()
+            self._base = None
+            self._port = None
+            if not isinstance(exc, OSError):
+                raise
+            if not binary.is_file():
+                raise RuntimeBinaryMissingError(
+                    f"Irodori executable disappeared before launch: {binary}"
+                ) from exc
+            if isinstance(exc, FileNotFoundError):
+                raise RuntimeDynamicLibraryError(
+                    f"Irodori executable exists but its loader or a shared library is missing: {binary}; {exc}"
+                ) from exc
+            raise RuntimeStartupError(
+                f"Could not launch Irodori runtime: binary={binary}; error={exc}"
+            ) from exc
 
         deadline = time.monotonic() + STARTUP_TIMEOUT
         last_error = None
         time.sleep(PORT_PROBE_INITIAL_DELAY_S)
-        # Phase 1: fast loopback TCP probe avoids Winsock SYN backoff before listen().
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
                 code = self._process.returncode
+                log_tail = self._log_tail()
                 self._process = None
                 self._close_log()
-                raise RuntimeError(
-                    f"Rust TTS exited during model load (exit={code}). Log: {log_path}\n{self._log_tail()}"
-                )
+                error_type, message = _startup_failure_message(log_tail, log_path, code)
+                raise error_type(message)
             if _is_port_listening(port, timeout=PORT_PROBE_TIMEOUT_S):
                 break
             time.sleep(PORT_PROBE_INTERVAL_S)
-        # Phase 2: wait for HTTP /healthz once the socket is listening.
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
                 code = self._process.returncode
+                log_tail = self._log_tail()
                 self._process = None
                 self._close_log()
-                raise RuntimeError(
-                    f"Rust TTS exited during model load (exit={code}). Log: {log_path}\n{self._log_tail()}"
-                )
+                error_type, message = _startup_failure_message(log_tail, log_path, code)
+                raise error_type(message)
             try:
                 raw, _ = self._urlopen("/healthz", timeout=2)
                 status = json.loads(raw)
+                if not isinstance(status, dict):
+                    raise RuntimeAPIIncompatibleError(
+                        f"Irodori /healthz must return a JSON object; log={log_path}"
+                    )
                 reported_backend = status.get("backend")
-                backend_ok = (
-                    reported_backend == backend
-                    or (backend == "auto" and reported_backend in ("cuda", "vulkan"))
+                backend_ok = reported_backend == backend or (
+                    backend == "auto" and reported_backend in ("cuda", "vulkan")
                 )
-                if status.get("status") == "ok" and backend_ok:
-                    actual_backend = reported_backend or backend
-                    self.cuda = actual_backend == "cuda"
-                    update = {
-                        "status": "ready",
-                        "backend": actual_backend,
-                        "device": status.get("device"),
-                        "setup_ms": status.get("setup_ms"),
-                        "sample_rate": status.get("sample_rate", 48000),
-                        "rust_server_pid": self._process.pid,
-                        "rust_server_port": self._port,
-                        "runtime_log": str(log_path.relative_to(ROOT)),
-                    }
-                    if "codec_math" in status:
-                        update["codec_math"] = status["codec_math"]
-                    self.info.update(update)
-                    return
-            except Exception as exc:  # startup remains bounded and reports the process log
+                if status.get("status") != "ok" or not backend_ok:
+                    last_error = RuntimeAPIIncompatibleError(
+                        f"Irodori /healthz backend mismatch: requested={backend!r}, got={reported_backend!r}"
+                    )
+                    time.sleep(0.08)
+                    continue
+                actual_backend = reported_backend or backend
+                actual_dtype = status.get("dtype", "bf16")
+                actual_codec_math = status.get("codec_math", decoder_math)
+                sample_rate = status.get("sample_rate", 48000)
+                if not isinstance(actual_dtype, str) or not actual_dtype:
+                    raise RuntimeAPIIncompatibleError(f"Irodori /healthz is missing dtype; log={log_path}")
+                if not isinstance(actual_codec_math, str) or not actual_codec_math:
+                    raise RuntimeAPIIncompatibleError(f"Irodori /healthz is missing codec_math; log={log_path}")
+                if sample_rate != 48000:
+                    raise RuntimeAPIIncompatibleError(
+                        f"Irodori /healthz sample_rate must be 48000, got {sample_rate!r}; log={log_path}"
+                    )
+                self.cuda = actual_backend == "cuda"
+                self.info.update({
+                    "status": "ready", "backend": actual_backend, "precision": actual_dtype,
+                    "codec_math": actual_codec_math, "device": status.get("device"),
+                    "setup_ms": status.get("setup_ms"), "sample_rate": sample_rate,
+                    "rust_server_pid": self._process.pid, "rust_server_port": self._port,
+                    "runtime_log": str(log_path.relative_to(ROOT)),
+                })
+                self.info["engine_revision"] = runtime_revision(
+                    binary, backend=actual_backend, dtype=actual_dtype, codec_math=actual_codec_math,
+                )
+                return
+            except RuntimeAPIIncompatibleError:
+                self._stop_process(force=True)
+                raise
+            except Exception as exc:
                 last_error = exc
             time.sleep(0.08)
+        log_tail = self._log_tail()
+        error_type, failure = _startup_failure_message(
+            log_tail, log_path, self._process.returncode if self._process else None
+        )
         self._stop_process(force=True)
+        if error_type is not RuntimeStartupError:
+            raise error_type(
+                f"{failure}; startup timeout={STARTUP_TIMEOUT}s; last error={last_error!r}\n{log_tail}"
+            )
         raise TimeoutError(
             f"Rust TTS did not become ready within {STARTUP_TIMEOUT}s; "
-            f"last error={last_error!r}\n{self._log_tail()}"
+            f"last error={last_error!r}\n{log_tail}"
         )
 
     def _close_log(self):
@@ -535,7 +690,7 @@ class Voice:
             self._log.close()
             self._log = None
 
-    def _stop_process(self, *, force=False):
+    def _stop_process(self, *, force=False) -> bool:
         process = self._process
         if process and process.poll() is None:
             if not force:
@@ -548,16 +703,23 @@ class Voice:
                 except subprocess.TimeoutExpired:
                     force = True
             if force and process.poll() is None:
-                process.kill()
+                try:
+                    process.kill()
+                except OSError:
+                    pass
                 try:
                     process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, OSError):
                     pass
+        if process and process.poll() is None:
+            self.info["status"] = "stopping"
+            return False
         self._process = None
         self._base = None
         self._port = None
         self.info["status"] = "stopped"
         self._close_log()
+        return True
 
     def warmup(self, steps=DEFAULT_STEPS):
         start = time.perf_counter()

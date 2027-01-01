@@ -13,6 +13,8 @@ from fastapi import FastAPI
 
 from . import updater as u
 
+TEST_TMP = Path(__file__).resolve().parents[1] / ".cache" / "tmp" / "updater-tests"
+
 
 def archive(files):
     data = io.BytesIO()
@@ -46,9 +48,11 @@ FILES = {HTML: NEW, "KonDream.exe": b"stub", "runtime/python.exe": b"stub", "app
 
 class UpdateTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        TEST_TMP.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
+        self.enterContext(patch.object(u.sys, "platform", "win32"))
 
     def test_stable_only(self):
         self.assertGreater(u.version("v1.10.0"), u.version("v1.9.2"))
@@ -242,3 +246,32 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 await c.post("/v1/update/check", headers=headers)
                 await wait()
                 self.assertEqual(fetch.call_count, 8)
+
+
+class LinuxUpdateTests(unittest.IsolatedAsyncioTestCase):
+    def test_linux_check_is_manual_and_never_selects_windows_assets(self):
+        job = u.Updates()
+        windows_assets = {"KonDream-Lite-v9.0.0.zip": b"windows-only"}
+        with patch.object(u.sys, "platform", "linux"), \
+             patch.object(u, "fetch", fake_fetch(windows_assets)), \
+             patch.object(u, "choose", side_effect=AssertionError("must not select a Windows package")), \
+             patch.object(job, "destination", side_effect=AssertionError("must not create a destination")):
+            job.check()
+        self.assertEqual(job.state["status"], "manual")
+        self.assertEqual(job.state["latest"], "v9.0.0")
+        self.assertIn("Linux", job.state["message"])
+
+    async def test_linux_update_routes_reject_install_and_open(self):
+        app = FastAPI()
+        app.include_router(u.update_router())
+        headers = {"origin": "http://127.0.0.1", "x-kondream-update": "1"}
+        with patch.object(u.sys, "platform", "linux"):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=headers["origin"]
+            ) as client:
+                install = await client.post("/v1/update/install", headers=headers, json={})
+                open_folder = await client.post("/v1/update/open", headers=headers, json={})
+        self.assertEqual(install.status_code, 409)
+        self.assertEqual(open_folder.status_code, 409)
+        self.assertIn("Linux", install.json()["detail"])
+        self.assertIn("Linux", open_folder.json()["detail"])

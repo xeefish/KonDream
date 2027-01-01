@@ -1,4 +1,7 @@
+import asyncio
 import json,unittest,httpx
+import os
+import threading
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -7,6 +10,17 @@ from .chat import MemoryDraft, memory_confirm
 from types import SimpleNamespace
 from fastapi import HTTPException
 from .chat import parse_gemini_reply,parse_reply,send,Chat,MemoryImport,memory_import
+
+
+PROJECT_TEST_TMP = Path(os.environ.get(
+    "KONDREAM_TEST_TMP",
+    Path(__file__).resolve().parents[1] / ".cache" / "tmp" / "chat-tests",
+))
+
+
+def project_tempdir():
+    PROJECT_TEST_TMP.mkdir(parents=True, exist_ok=True)
+    return TemporaryDirectory(dir=PROJECT_TEST_TMP)
 
 def gemini_result(content,reason="STOP"):
     return httpx.Response(200,json={"candidates":[{"finishReason":reason,"content":{"parts":[{"text":content}]}}]})
@@ -25,12 +39,89 @@ def setUpModule():
 
 
 class ReplyTests(unittest.IsolatedAsyncioTestCase):
+    def assert_linux_manual_command(self, server_mod, command, root, port, executable, message=""):
+        import shlex
+
+        env = server_mod._linux_tui_environment(root, port)
+        env_keys = (
+            "HOME", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+            "XDG_STATE_HOME", "XDG_CACHE_HOME", "PIP_CACHE_DIR", "UV_CACHE_DIR",
+            "PYTHONPYCACHEPREFIX", "PYTHONPATH", "PYTHONUTF8", "PET_VOICE_SERVICE_URL",
+        )
+        expected_argv = [
+            "env",
+            *(f"{key}={env[key]}" for key in env_keys),
+            executable,
+            "-B", "-X", "utf8", "-u",
+            str(root / "tools" / "start_voice_tui.py"),
+        ]
+        self.assertTrue(command)
+        self.assertEqual(shlex.split(command), expected_argv)
+        if message:
+            self.assertNotIn(message, command)
+
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(project_tempdir()))
         self.enterContext(patch.object(memory_store, 'STORE_PATH', root/'memory.json'))
         self.enterContext(patch.object(memory_store, '_LEGACY_PATH', root/'old.json'))
         self.enterContext(patch.dict('os.environ', {'GEMINI_API_KEY':'','DEEPSEEK_API_KEY':''}))
         self.enterContext(patch('pet_voice.chat.load_key', return_value=''))
+
+    async def test_key_config_uses_one_storage_snapshot_off_event_loop(self):
+        from fastapi import FastAPI
+        from . import chat
+
+        loop_thread = threading.get_ident()
+        snapshot_threads = []
+
+        def snapshot():
+            snapshot_threads.append(threading.get_ident())
+            return (
+                {"available": False, "backend": None, "message": "unknown"},
+                {"deepseek": "unknown", "gemini": "unknown"},
+            )
+
+        app = FastAPI()
+        app.include_router(chat.router)
+        with patch.object(chat, "storage_snapshot", side_effect=snapshot) as inspect, \
+             patch.object(chat, "migration_status", return_value={"required": False, "message": ""}):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+            ) as client:
+                response = await client.get("/chat/config")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(inspect.call_count, 1)
+        self.assertEqual(len(snapshot_threads), 1)
+        self.assertNotEqual(snapshot_threads[0], loop_thread)
+        data = response.json()
+        self.assertEqual(data["saved"], {"deepseek": False, "gemini": False})
+        self.assertEqual(data["saved_state"], {"deepseek": "unknown", "gemini": "unknown"})
+        self.assertFalse(data["key_storage"]["available"])
+
+    async def test_key_delete_requires_server_confirmation_when_storage_is_unknown(self):
+        from fastapi import FastAPI
+        from . import chat, keystore
+
+        app = FastAPI()
+        app.include_router(chat.router)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+            with patch.object(
+                chat, "delete_key",
+                side_effect=keystore.KeyStorageUnavailable("unknown"),
+            ) as remove:
+                unknown = await client.delete("/chat/key/deepseek")
+            self.assertEqual(unknown.status_code, 503)
+            self.assertIn("无法确认", unknown.json()["detail"])
+            remove.assert_called_once_with("deepseek")
+
+            with patch.object(chat, "delete_key") as remove:
+                absent_or_deleted = await client.delete("/chat/key/gemini")
+            self.assertEqual(absent_or_deleted.status_code, 200)
+            self.assertEqual(absent_or_deleted.json(), {"saved": False, "confirmed": True})
+            remove.assert_called_once_with("gemini")
 
     async def test_memory_http_routes(self):
         from .server import make_app
@@ -353,23 +444,382 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
                 await client.aclose()
             chat_mod._gemini_client = prev
 
-    async def test_open_tui_route(self):
-        from .server import make_app
-        transport = httpx.ASGITransport(app=make_app(chat_only=True))
-        async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8876') as client:
-            with patch('pet_voice.server.subprocess.Popen') as mock_popen:
-                res = await client.post('/v1/open-tui', json={})
-            self.assertEqual(res.status_code, 200)
-            self.assertEqual(res.json(), {'ok': True})
-            mock_popen.assert_called_once()
-            cmd = mock_popen.call_args.args[0]
-            self.assertTrue(any('start_voice_tui.py' in str(part) for part in cmd))
+    async def test_no_voice_mode_skips_boot_and_rejects_voice_routes(self):
+        from unittest.mock import AsyncMock
+        from .server import Desktop, make_app
 
-    async def test_open_tui_portable_uses_runtime_python(self):
-        import tempfile
+        app = make_app(chat_only=True, no_voice=True)
+        with patch.object(Desktop, "boot", new_callable=AsyncMock) as boot:
+            async with app.router.lifespan_context(app):
+                self.assertEqual(app.state.desk.phase, "idle")
+                self.assertIsNone(app.state.desk.loading)
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    health = await client.get("/health")
+                    self.assertEqual(health.status_code, 200)
+                    self.assertFalse(health.json()["voice_enabled"])
+                    self.assertEqual(health.json()["status"], "idle")
+                    wake = await client.post("/v1/wake", json={})
+                    self.assertEqual(wake.status_code, 409)
+                    self.assertIn("--no-voice", wake.json()["detail"])
+                    monitor = await client.post("/v1/open-tui", json={})
+                    self.assertEqual(monitor.status_code, 409)
+            boot.assert_not_awaited()
+
+    async def test_chat_only_default_still_starts_voice(self):
+        from unittest.mock import AsyncMock
+        from .server import Desktop, make_app
+
+        boot = AsyncMock()
+        app = make_app(chat_only=True)
+        with patch.object(Desktop, "boot", new=boot):
+            async with app.router.lifespan_context(app):
+                await app.state.desk.loading
+                self.assertEqual(app.state.desk.phase, "loading")
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    wake = await client.post("/v1/wake", json={})
+                    self.assertEqual(wake.status_code, 200)
+                    self.assertEqual(wake.json()["status"], "loading")
+            boot.assert_awaited_once_with()
+
+    async def test_browser_open_false_keeps_server_lifespan_running(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from .server import make_app
+
+        url = "http://127.0.0.1:18876/"
+        app = make_app(no_voice=True, open_url=url)
+        output = StringIO()
+        with patch("pet_voice.server.webbrowser.open", return_value=False), redirect_stderr(output):
+            async with app.router.lifespan_context(app):
+                await asyncio.sleep(0.9)
+                self.assertEqual(app.state.desk.phase, "idle")
+        self.assertIn(url, output.getvalue())
+        self.assertIn("手动访问", output.getvalue())
+
+    def test_browser_open_exception_is_reported_without_raising(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from .server import _open_local_browser
+
+        url = "http://127.0.0.1:18876/"
+        output = StringIO()
+        with patch("pet_voice.server.webbrowser.open", side_effect=OSError("no browser")), redirect_stderr(output):
+            self.assertFalse(_open_local_browser(url))
+        self.assertIn(url, output.getvalue())
+        self.assertIn("no browser", output.getvalue())
+
+    async def test_open_tui_route_uses_linux_terminal_and_service_port(self):
         from pathlib import Path
         from . import server as server_mod
-        with tempfile.TemporaryDirectory() as tmp:
+        executable = server_mod.sys.executable
+        transport = httpx.ASGITransport(app=server_mod.make_app(chat_only=True))
+        with project_tempdir() as raw:
+            root = Path(raw)
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "start_voice_tui.py").write_text("# stub\n", encoding="utf-8")
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8876") as client:
+                with patch.object(server_mod, "ROOT", root), \
+                     patch.object(server_mod, "_is_windows", return_value=False), \
+                     patch.dict("os.environ", {"DISPLAY": ":1", "WAYLAND_DISPLAY": ""}), \
+                     patch.object(server_mod, "_linux_graphical_session_available", return_value=True), \
+                     patch.object(server_mod.shutil, "which", side_effect=lambda name: "/usr/bin/x-terminal-emulator" if name == "x-terminal-emulator" else None), \
+                     patch("pet_voice.server.subprocess.Popen") as mock_popen:
+                    response = await client.post("/v1/open-tui", json={})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["ok"], True)
+            self.assertEqual(response.json()["mode"], "launch-requested")
+            self.assertFalse(response.json()["confirmed_open"])
+            self.assertEqual(response.json()["port"], 8876)
+            self.assert_linux_manual_command(
+                server_mod, response.json()["manual_command"], root, 8876, executable,
+            )
+            command = mock_popen.call_args.args[0]
+            self.assertEqual(command[:2], ["/usr/bin/x-terminal-emulator", "-e"])
+            self.assertEqual(command[2], server_mod.sys.executable)
+            self.assertIn("-B", command)
+            self.assertTrue(any("start_voice_tui.py" in str(part) for part in command))
+            env = mock_popen.call_args.kwargs["env"]
+            self.assertEqual(env["PET_VOICE_SERVICE_URL"], "http://127.0.0.1:8876")
+            self.assertEqual(env["HOME"], str(root / ".cache/home"))
+            self.assertEqual(env["XDG_CONFIG_HOME"], str(root / ".cache/xdg-config"))
+            self.assertEqual(env["XDG_DATA_HOME"], str(root / ".cache/xdg-data"))
+            self.assertEqual(env["XDG_STATE_HOME"], str(root / ".cache/xdg-state"))
+            self.assertTrue(env["TMPDIR"].startswith(str(root / ".cache")))
+
+    async def test_open_tui_without_graphical_session_returns_manual_command(self):
+        from pathlib import Path
+        from . import server as server_mod
+        executable = "/home/user/中文 目录/python3"
+        transport = httpx.ASGITransport(app=server_mod.make_app(chat_only=True))
+        with project_tempdir() as raw:
+            root = Path(raw)
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "start_voice_tui.py").write_text("# stub\n", encoding="utf-8")
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8876") as client:
+                with patch.object(server_mod, "ROOT", root), \
+                     patch.object(server_mod, "_is_windows", return_value=False), \
+                     patch.object(server_mod.sys, "executable", executable), \
+                     patch.dict("os.environ", {"DISPLAY": "", "WAYLAND_DISPLAY": ""}), \
+                     patch.object(server_mod, "_linux_graphical_session_available", return_value=False), \
+                     patch("pet_voice.server.subprocess.Popen") as mock_popen:
+                    response = await client.post("/v1/open-tui", json={})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["reason"], "no_graphical_session")
+            self.assertIn("图形显示会话", response.json()["message"])
+            self.assert_linux_manual_command(
+                server_mod,
+                response.json()["manual_command"],
+                root,
+                8876,
+                executable,
+                response.json()["message"],
+            )
+            mock_popen.assert_not_called()
+
+    async def test_open_tui_without_terminal_returns_manual_command(self):
+        from pathlib import Path
+        from . import server as server_mod
+        executable = server_mod.sys.executable
+        transport = httpx.ASGITransport(app=server_mod.make_app(chat_only=True))
+        with project_tempdir() as raw:
+            root = Path(raw)
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "start_voice_tui.py").write_text("# stub\n", encoding="utf-8")
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8876") as client:
+                with patch.object(server_mod, "ROOT", root), \
+                     patch.object(server_mod, "_is_windows", return_value=False), \
+                     patch.dict("os.environ", {"DISPLAY": ":1", "WAYLAND_DISPLAY": ""}), \
+                     patch.object(server_mod, "_linux_graphical_session_available", return_value=True), \
+                     patch.object(server_mod.shutil, "which", return_value=None), \
+                     patch("pet_voice.server.subprocess.Popen") as mock_popen:
+                    response = await client.post("/v1/open-tui", json={})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["reason"], "no_terminal")
+            self.assertIn("未找到可用的终端", response.json()["message"])
+            self.assert_linux_manual_command(
+                server_mod,
+                response.json()["manual_command"],
+                root,
+                8876,
+                executable,
+                response.json()["message"],
+            )
+            mock_popen.assert_not_called()
+
+    async def test_open_tui_launch_failure_keeps_manual_command_separate(self):
+        from pathlib import Path
+        from . import server as server_mod
+        executable = server_mod.sys.executable
+
+        with project_tempdir() as raw:
+            root = Path(raw)
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "start_voice_tui.py").write_text("# stub\n", encoding="utf-8")
+            transport = httpx.ASGITransport(app=server_mod.make_app(chat_only=True))
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8876") as client:
+                with patch.object(server_mod, "ROOT", root), \
+                     patch.object(server_mod, "_is_windows", return_value=False), \
+                     patch.object(server_mod, "_linux_graphical_session_available", return_value=True), \
+                     patch.object(server_mod.shutil, "which", side_effect=lambda name: "/usr/bin/xterm" if name == "xterm" else None), \
+                     patch("pet_voice.server.subprocess.Popen", side_effect=OSError("terminal failed")):
+                    response = await client.post("/v1/open-tui", json={})
+
+            self.assertEqual(response.status_code, 500)
+            self.assertEqual(response.json()["reason"], "launch_failed")
+            self.assertIn("terminal failed", response.json()["message"])
+            self.assert_linux_manual_command(
+                server_mod,
+                response.json()["manual_command"],
+                root,
+                8876,
+                executable,
+                response.json()["message"],
+            )
+
+    def test_tui_script_validation_rejects_root_tools_and_script_symlinks(self):
+        import os
+        from pathlib import Path
+        from . import server as server_mod
+
+        if os.name == "nt":
+            self.skipTest("Symlink validation test requires Linux symlink privileges")
+        with project_tempdir() as raw:
+            base = Path(raw)
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "start_voice_tui.py").write_text("# outside\n", encoding="utf-8")
+
+            root_target = base / "root-target"
+            (root_target / "tools").mkdir(parents=True)
+            (root_target / "tools" / "start_voice_tui.py").write_text("# local\n", encoding="utf-8")
+            root_link = base / "root-link"
+            root_link.symlink_to(root_target, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink|junction"):
+                server_mod._checked_project_root(root_link)
+
+            tools_root = base / "tools-link-project"
+            tools_root.mkdir()
+            (tools_root / "tools").symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink|junction"):
+                server_mod._checked_project_file(tools_root, "tools/start_voice_tui.py")
+
+            script_root = base / "script-link-project"
+            (script_root / "tools").mkdir(parents=True)
+            (script_root / "tools" / "start_voice_tui.py").symlink_to(
+                outside / "start_voice_tui.py"
+            )
+            with self.assertRaisesRegex(RuntimeError, "symlink|junction"):
+                server_mod._checked_project_file(script_root, "tools/start_voice_tui.py")
+
+    def test_server_tui_environment_rejects_unsafe_cache_and_is_project_local(self):
+        import os
+        from pathlib import Path
+        from . import server as server_mod
+
+        if os.name == "nt":
+            self.skipTest("Linux project-local environment test")
+        with project_tempdir() as raw:
+            root = Path(raw)
+            with patch.dict("os.environ", {
+                "HOME": "/outside/home",
+                "XDG_CONFIG_HOME": "/outside/config",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+            }):
+                env = server_mod._linux_tui_environment(root, 18876)
+            expected = {
+                "HOME": ".cache/home",
+                "TMPDIR": ".cache/tmp",
+                "XDG_CACHE_HOME": ".cache/xdg-cache",
+                "XDG_CONFIG_HOME": ".cache/xdg-config",
+                "XDG_DATA_HOME": ".cache/xdg-data",
+                "XDG_STATE_HOME": ".cache/xdg-state",
+                "PYTHONPYCACHEPREFIX": ".cache/pycache",
+            }
+            for name, relative in expected.items():
+                self.assertEqual(env[name], str(root / relative))
+            self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+
+        with project_tempdir() as raw:
+            base = Path(raw)
+            root, outside = base / "project", base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            try:
+                (root / ".cache").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege unavailable (WinError 1314)")
+                raise
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                server_mod._linux_tui_environment(root, 18876)
+
+    def test_linux_graphical_session_probe_rejects_stale_display_and_accepts_wayland_socket(self):
+        import os
+        import socket
+        from pathlib import Path
+        from . import server as server_mod
+
+        if os.name == "nt":
+            self.skipTest("Linux graphical-session socket test")
+        self.assertFalse(server_mod._linux_graphical_session_available({
+            "DISPLAY": ":9876", "WAYLAND_DISPLAY": "", "XDG_RUNTIME_DIR": "",
+        }))
+        with project_tempdir() as raw:
+            runtime = Path(raw)
+            socket_path = runtime / "wayland-test"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                listener.bind(str(socket_path))
+                listener.listen(1)
+                self.assertTrue(server_mod._linux_graphical_session_available({
+                    "DISPLAY": "", "WAYLAND_DISPLAY": "wayland-test",
+                    "XDG_RUNTIME_DIR": str(runtime),
+                }))
+            finally:
+                listener.close()
+
+    def test_tui_child_environment_uses_project_home_and_rejects_symlink_cache(self):
+        import os
+        from pathlib import Path
+        from tools import start_voice_tui as tui
+
+        if os.name == "nt":
+            self.skipTest("Linux project-local environment test")
+        with project_tempdir() as raw:
+            root = Path(raw)
+            with patch.object(tui, "ROOT", root), \
+                 patch.dict("os.environ", {"HOME": "/outside/home", "XDG_DATA_HOME": "/outside/data"}):
+                env = tui._child_environment()
+            self.assertEqual(env["HOME"], str(root / ".cache/home"))
+            self.assertEqual(env["TMPDIR"], str(root / ".cache/tmp"))
+            self.assertEqual(env["XDG_CONFIG_HOME"], str(root / ".cache/xdg-config"))
+            self.assertEqual(env["XDG_DATA_HOME"], str(root / ".cache/xdg-data"))
+            self.assertEqual(env["XDG_STATE_HOME"], str(root / ".cache/xdg-state"))
+            self.assertEqual(env["XDG_CACHE_HOME"], str(root / ".cache/xdg-cache"))
+            self.assertEqual(env["PYTHONPYCACHEPREFIX"], str(root / ".cache/pycache"))
+
+        with project_tempdir() as raw:
+            base = Path(raw)
+            root, outside = base / "project", base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            try:
+                (root / ".cache").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege unavailable (WinError 1314)")
+                raise
+            with patch.object(tui, "ROOT", root):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    tui._child_environment()
+
+    def test_tui_service_log_refuses_symlink_target(self):
+        import os
+        from pathlib import Path
+        from tools import start_voice_tui as tui
+
+        if os.name == "nt":
+            self.skipTest("Linux no-follow log open test")
+        with project_tempdir() as raw:
+            root = Path(raw)
+            logs = root / ".cache" / "logs"
+            logs.mkdir(parents=True)
+            outside = root / "outside.log"
+            outside.write_text("preserve", encoding="utf-8")
+            link = logs / "voice_tui_service.log"
+            link.symlink_to(outside)
+            with patch.object(tui, "ROOT", root):
+                with self.assertRaises(OSError):
+                    tui._open_service_log(link)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "preserve")
+
+    def test_tui_service_log_refuses_symlink_parent(self):
+        import os
+        from pathlib import Path
+        from tools import start_voice_tui as tui
+
+        if os.name == "nt":
+            self.skipTest("Symlink validation test requires Linux symlink privileges")
+        with project_tempdir() as raw:
+            root = Path(raw)
+            outside = root / "outside"
+            outside.mkdir()
+            (root / ".cache").mkdir()
+            (root / ".cache" / "logs").symlink_to(outside, target_is_directory=True)
+            with patch.object(tui, "ROOT", root):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    tui._open_service_log(root / ".cache/logs/voice_tui_service.log")
+
+    async def test_open_tui_portable_uses_runtime_python(self):
+        from pathlib import Path
+        from . import server as server_mod
+        with project_tempdir() as tmp:
             base = Path(tmp)
             runtime_py = base / 'runtime' / 'python.exe'
             runtime_py.parent.mkdir(parents=True)
@@ -380,7 +830,9 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
             monitor.write_text('# stub\n', encoding='utf8')
             transport = httpx.ASGITransport(app=server_mod.make_app(chat_only=True))
             async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8876') as client:
-                with patch.object(server_mod, 'ROOT', app_dir), \
+                with patch.object(server_mod, '_is_windows', return_value=True), \
+                     patch.object(server_mod.subprocess, 'CREATE_NEW_CONSOLE', 0x10, create=True), \
+                     patch.object(server_mod, 'ROOT', app_dir), \
                      patch.object(server_mod.sys, 'executable', r'C:\fake\KonDream.exe'), \
                      patch('pet_voice.server.subprocess.Popen') as mock_popen:
                     res = await client.post('/v1/open-tui', json={})
@@ -390,8 +842,14 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
                 cmd = mock_popen.call_args.args[0]
                 self.assertEqual(cmd[0], str(runtime_py))
                 self.assertNotIn('KonDream.exe', cmd[0])
+                self.assertIn('-B', cmd)
                 self.assertIn(str(monitor), cmd)
                 self.assertEqual(cmd[-1], '8876')
+                self.assertEqual(mock_popen.call_args.kwargs["creationflags"], 0x10)
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["env"]["XDG_STATE_HOME"],
+                    str(app_dir / ".cache/xdg-state"),
+                )
 
     async def test_mio_persona_send_deepseek_and_gemini(self):
         ds_req = SimpleNamespace(headers={"x-deepseek-key": "test"})
@@ -471,7 +929,7 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_history_character_isolation(self):
         from . import history_store
         from .server import make_app
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(project_tempdir()))
         self.enterContext(patch.object(history_store, "STORE_PATH", root / "history.json"))
         self.enterContext(patch.object(history_store, "_LEGACY_PATH", root / "old_history.json"))
 
@@ -524,7 +982,7 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         from .characters import CHARACTERS
         from .server import make_app
 
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(project_tempdir()))
         self.enterContext(patch.object(history_store, "STORE_PATH", root / "history.json"))
         self.enterContext(patch.object(history_store, "_LEGACY_PATH", root / "old_history.json"))
 
@@ -575,6 +1033,162 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("时乃空", sys_prompt)
                 self.assertIn("[关于时乃空] 时乃空喜欢唱歌和布丁", sys_prompt)
                 self.assertNotIn("大神澪擅长占卜", sys_prompt)
+
+    def test_monitor_gpu_n_a_values_preserve_other_fields(self):
+        import importlib.util
+        if importlib.util.find_spec("rich") is None or importlib.util.find_spec("psutil") is None:
+            self.skipTest("Rich/psutil are not installed in the active project environment")
+        from . import monitor
+        output = "N/A, 1024, 8192, N/A, [N/A]\n"
+        with patch.object(monitor.subprocess, "check_output", return_value=output) as check_output:
+            gpu = monitor.gpu_stats("nvidia-smi")
+        self.assertEqual(check_output.call_args.args[0][0], "nvidia-smi")
+        self.assertEqual(check_output.call_args.kwargs["timeout"], 2)
+        self.assertIsNone(gpu["load"])
+        self.assertEqual(gpu["used"], 1024)
+        self.assertEqual(gpu["total"], 8192)
+        self.assertIsNone(gpu["temp"])
+        self.assertIsNone(gpu["watts"])
+        panel = monitor.build_status_panel({}, 0.0, None, 0.0, 0.0, 1.0, 0.0, gpu)
+        self.assertIsNotNone(panel)
+
+    def test_monitor_without_nvidia_smi_still_renders_cpu(self):
+        import importlib.util
+        if importlib.util.find_spec("rich") is None or importlib.util.find_spec("psutil") is None:
+            self.skipTest("Rich/psutil are not installed in the active project environment")
+        from . import monitor
+        state = {"service": "pet-voice-v1", "status": "ready", "runtime": {}, "cached_phrases": []}
+        metrics = (0.0, None, 0.0, 0.5, 1.0, 50.0, None)
+        with patch.object(monitor.shutil, "which", return_value=None), \
+             patch.object(monitor, "poll", return_value=state), \
+             patch.object(monitor, "sample_metrics", return_value=metrics), \
+             patch.object(monitor, "make_layout", return_value="cpu-layout"), \
+             patch.object(monitor, "Console") as console, \
+             patch.object(monitor.subprocess, "check_output") as check_output:
+            self.assertEqual(monitor.watch(8876, once=True), 0)
+        console.return_value.print.assert_called_once_with("cpu-layout")
+        check_output.assert_not_called()
+
+    def test_tui_rich_monitor_uses_current_python_without_auto_switch(self):
+        from tools import start_voice_tui as tui
+        with project_tempdir() as raw:
+            root = Path(raw)
+            with patch.object(tui, "ROOT", root), \
+                 patch.object(tui, "_is_windows", return_value=False), \
+                 patch.object(tui.sys, "executable", "/project/.petservice/bin/python"), \
+                 patch.object(tui, "reset_terminal"), \
+                 patch.object(tui.subprocess, "call", return_value=0) as call:
+                self.assertEqual(tui.run_cpu_monitor(auto_switch=False), 0)
+        command = call.call_args.args[0]
+        self.assertEqual(command[0], "/project/.petservice/bin/python")
+        self.assertIn("-B", command)
+        self.assertIn("pet_voice.monitor", command)
+        self.assertNotIn("--auto-switch", command)
+        env = call.call_args.kwargs["env"]
+        self.assertEqual(env["HOME"], str(root / ".cache/home"))
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(root / ".cache/xdg-config"))
+        self.assertEqual(env["XDG_DATA_HOME"], str(root / ".cache/xdg-data"))
+        self.assertEqual(env["XDG_STATE_HOME"], str(root / ".cache/xdg-state"))
+
+    def test_portable_monitor_propagates_rich_and_native_exit_codes(self):
+        from desktop import portable_monitor
+
+        argv = ["portable_monitor.py", "8876"]
+        with patch.object(portable_monitor.sys, "argv", argv), \
+             patch.object(portable_monitor.tui, "request", return_value={
+                 "service": "pet-voice-v1", "status": "ready", "runtime": {},
+             }), \
+             patch.object(portable_monitor.tui, "native_monitor_available", return_value=False), \
+             patch.object(portable_monitor.tui, "run_cpu_monitor", return_value=7):
+            self.assertEqual(portable_monitor._windows_main(), 7)
+
+        with patch.object(portable_monitor.sys, "argv", argv), \
+             patch.object(portable_monitor.tui, "request", return_value={
+                 "service": "pet-voice-v1", "status": "ready",
+                 "runtime": {"rust_server_port": 19901},
+             }), \
+             patch.object(portable_monitor.tui, "run_rust_monitor", return_value=9):
+            self.assertEqual(portable_monitor._windows_main(), 9)
+
+        with patch.object(portable_monitor.sys, "argv", argv), \
+             patch.object(portable_monitor.tui, "request", side_effect=[
+                 {"service": "pet-voice-v1", "status": "ready",
+                  "runtime": {"rust_server_port": 19901}},
+                 {"service": "pet-voice-v1", "status": "ready", "runtime": {}},
+             ]), \
+             patch.object(portable_monitor.tui, "native_monitor_available", return_value=True), \
+             patch.object(portable_monitor.tui, "run_rust_monitor", return_value=portable_monitor.tui.SWITCH_EXIT), \
+             patch.object(portable_monitor.tui, "run_cpu_monitor", return_value=13):
+            self.assertEqual(portable_monitor._windows_main(), 13)
+
+    def test_tui_native_monitor_inherits_project_local_environment(self):
+        import os
+        from tools import start_voice_tui as tui
+
+        if os.name == "nt":
+            self.skipTest("Linux native monitor environment test")
+        class FinishedProcess:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+        with patch.object(tui, "native_monitor_available", return_value=True), \
+             patch.object(tui, "reset_terminal"), \
+             patch.object(tui.subprocess, "Popen", return_value=FinishedProcess()) as popen:
+            self.assertEqual(tui.run_rust_monitor(19901, tui.ROOT / "monitor"), 0)
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["HOME"], str(tui.ROOT / ".cache/home"))
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(tui.ROOT / ".cache/xdg-config"))
+        self.assertEqual(env["XDG_DATA_HOME"], str(tui.ROOT / ".cache/xdg-data"))
+        self.assertEqual(env["XDG_STATE_HOME"], str(tui.ROOT / ".cache/xdg-state"))
+
+    def test_tui_monitor_binary_override_is_resolved_from_project_root(self):
+        from tools import start_voice_tui as tui
+        with patch.dict("os.environ", {tui.MONITOR_OVERRIDE: "runtime/custom/irodori-monitor"}):
+            self.assertEqual(
+                tui.native_monitor_path(),
+                tui.ROOT / "runtime/custom/irodori-monitor",
+            )
+        runtime_binary = tui.ROOT / ".cache/irodori/runtime/linux-test/irodori"
+        with patch.dict("os.environ", {tui.MONITOR_OVERRIDE: ""}), \
+             patch.object(tui, "select_runtime_monitor_binary",
+                          return_value=runtime_binary.with_name("irodori-monitor")):
+            self.assertEqual(
+                tui.native_monitor_path(),
+                runtime_binary.with_name("irodori-monitor"),
+            )
+
+    def test_tui_monitor_override_rejects_project_escape_and_symlink_escape(self):
+        from pathlib import Path
+        from tools import start_voice_tui as tui
+
+        with project_tempdir() as raw:
+            base = Path(raw)
+            project = base / "project"
+            outside = base / "outside"
+            project.mkdir()
+            outside.mkdir()
+            outside_monitor = outside / "irodori-monitor"
+            outside_monitor.write_bytes(b"monitor")
+
+            with patch.object(tui, "ROOT", project), \
+                 patch.dict("os.environ", {tui.MONITOR_OVERRIDE: str(outside_monitor)}):
+                with self.assertRaisesRegex(ValueError, "monitor binary.*project root"):
+                    tui.native_monitor_path()
+
+            link = project / "bin" / "irodori-monitor"
+            link.parent.mkdir()
+            try:
+                link.symlink_to(outside_monitor)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege unavailable (WinError 1314)")
+                raise
+            with patch.object(tui, "ROOT", project), \
+                 patch.dict("os.environ", {tui.MONITOR_OVERRIDE: str(link)}):
+                with self.assertRaisesRegex(ValueError, "monitor binary.*project root"):
+                    tui.native_monitor_path()
 
     def test_monitor_stages_panel_accepts_rust_keys(self):
         import importlib.util

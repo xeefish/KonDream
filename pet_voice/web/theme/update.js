@@ -10,13 +10,14 @@
   let next = 'check';
   function show(result) {
     const {status: state, latest, message} = result;
+    const linux = result.platform === 'linux';
     const busy = state === 'checking' || state === 'installing';
-    const available = state === 'available';
-    const installed = state === 'installed';
-    if (available || state === 'manual') settings.classList.add('has-update');
+    const available = state === 'available' && !linux;
+    const installed = state === 'installed' && !linux;
+    const manual = state === 'manual' || (linux && (state === 'available' || state === 'installed'));
+    if (available || manual) settings.classList.add('has-update');
     if (installed || state === 'current') settings.classList.remove('has-update');
     settings.setAttribute('aria-label', settings.classList.contains('has-update') ? '设置，有新版本' : '设置');
-    const manual = state === 'manual';
     repo.href = manual ? projectUrl + '/releases/latest' : projectUrl;
     repo.textContent = manual ? '最新发布页 ↗' : projectText;
     next = available ? 'install' : installed ? 'open' : 'check';
@@ -29,8 +30,11 @@
         ' ' + mb + ' MB。将安装到新目录，保留当前版本。';
     } else if (installed) {
       status.textContent = latest + ' 已安装。关闭当前桌宠后，请从新目录运行 KonDream.exe。' + message;
-    } else if (state === 'manual') {
-      status.textContent = '发现 ' + latest + '。' + message;
+    } else if (manual) {
+      const detail = linux && state !== 'manual'
+        ? 'Linux 版仅提供手动更新，请从发布页下载适合当前发行版的版本。'
+        : message;
+      status.textContent = '发现 ' + latest + '。' + detail;
     } else if (state === 'current') {
       status.textContent = '已是最新版本';
     } else {

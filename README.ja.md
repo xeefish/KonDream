@@ -42,6 +42,41 @@ Windows 10 / 11 x64 と WebView2 が必要です。3 人とも Rust/CUDA と CPU
 .\.petservice\Scripts\python.exe -m pet_voice.server --chat --open
 ```
 
+Windows のユニットテストはリポジトリのルートで実行します。
+
+```powershell
+.\.petservice\Scripts\python.exe -m unittest discover -s pet_voice -t . -v
+```
+
+### Linux / WSL2 のソース起動
+
+`./start.sh` は音声推論を初期化せず、ローカルのブラウザー UI とチャットを起動します。CUDA、PyTorch、pywebview、Windows WebView2 は不要です。Linux x86-64 と Python 3.12 を使用してください。
+
+音声を使う場合は [Vulkan ガイド](docs/linux-voice.md) または [CUDA ガイド](docs/linux-runtime-setup.md) に従ってランタイムと音声素材を準備し、`./start-linux.sh` でサービスを起動します。既定は Vulkan です。`IRODORI_BACKEND=cuda` を指定すると CUDA を利用できます。Linux CUDA の `--tile` は既定で `1024` です。`IRODORI_TILE` に `0`–`65536` の整数を指定すると変更できます。音声サービスは `./start-linux.sh --stop` で停止します。両方の起動方法は既定でポート `8876` を使うため、切り替える前に実行中のサービスを停止してください。
+
+リポジトリのルートで `setup-linux.sh` を実行して `.petservice` を初期化し、`requirements-linux.txt` に固定された依存関係をインストールします。セットアップスクリプトは新しい venv を作成した場合だけ、正規化したプロジェクトパスとランダムな nonce を含む所有権記録を書き込みます。既存の環境は上書きせず、所有権を確認できない環境はクリーンアップ時に保持します。
+
+```bash
+export HOME="$PWD/.cache/home" TMPDIR="$PWD/.cache/tmp"
+export XDG_CACHE_HOME="$PWD/.cache/xdg" PIP_CACHE_DIR="$PWD/.cache/pip"
+export UV_CACHE_DIR="$PWD/.cache/uv" PYTHONPYCACHEPREFIX="$PWD/.cache/pycache"
+PYTHON_BIN=python3.12 ./setup-linux.sh
+.petservice/bin/python -m pip install --cache-dir "$PIP_CACHE_DIR" -r requirements-linux.txt
+./start.sh --no-open --port 8876
+./start.sh --port 8876 --open
+./stop.sh --port 8876
+./test-linux.sh
+tools/test_cleanup_linux_cache.sh
+./clean-local.sh --dry-run
+./clean-local.sh --confirm
+```
+
+`PYTHON_BIN` で Python を指定できます。セットアップは venv を作成する前に Python 3.12 かどうかを確認します。`./test-linux.sh` は `pet_voice` のテストを自動検出します。Windows 専用の DPAPI テストは Linux ではスキップされます。`start.sh` は既定でブラウザーを開かず、`--open` で起動を要求できます。ログは `.cache/logs/` に保存されます。
+
+音声モニター TUI には音声対応サービスが必要です。プロジェクト内に環境パスを設定する手動起動コマンドは [CUDA ガイドの TUI セクション](docs/linux-runtime-setup.md#manual-linux-tui) を参照してください。`tools/start_voice_tui.py` は `PET_VOICE_SERVICE_URL` で接続先を選び、単独で起動する Rich monitor は `--port` を使用できます。ブラウザーからの起動にはローカルの Wayland または X11 ソケットと端末が必要です。条件を満たさない場合は、HTTP 409 と手動コマンドが返ります。成功応答（`mode=launch-requested`、`confirmed_open=false`）は起動要求の送信を示し、端末の表示は確認されません。
+
+クリーンアップ前にサービスを停止してください。引数なし、または `--dry-run` の `./clean-local.sh` はプレビューを表示します。`--confirm` を指定すると安全確認を通過した `.cache/{pip,uv,tmp,xdg,pycache,logs}` の内容を削除してから、`.petservice` の所有権を検証します。所有権を確認できない venv は保持され、終了ステータスは 1 になる場合があります。`.cache/home` の対話履歴や設定、その他のプロジェクトデータは保持されます。
+
 ## ライセンスとクレジット
 
 KonDream は非公式のファンプロジェクトです。[KonDream 非商用利用許諾契約 1.0](LICENSE) に基づき、非商用での利用・改変・無償再配布が可能です。再配布時には作者名とライセンス全文を残し、改変版には変更点を明記してください。商用利用には xeefish の事前の書面による許可が必要です。過去に MIT ライセンスで許諾された権利は引き続き有効です。

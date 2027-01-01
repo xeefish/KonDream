@@ -1036,10 +1036,45 @@ class EnginePlatformTests(unittest.TestCase):
         for devices, expected in cases:
             with self.subTest(devices=devices):
                 done = subprocess.CompletedProcess([], 0, json.dumps({"vulkan": devices}), "")
-                with patch.object(engine.subprocess, "run", return_value=done):
-                    self.assertEqual(engine._pick_vulkan_device(Path("irodori")), expected)
+                env = {"HOME": "project-local-home"}
+                with patch.object(engine.subprocess, "run", return_value=done) as run:
+                    self.assertEqual(engine._pick_vulkan_device(Path("irodori"), env=env), expected)
+                    self.assertIs(run.call_args.kwargs["env"], env)
         with patch.object(engine.subprocess, "run", side_effect=OSError), self.assertLogs(engine.LOG):
-            self.assertIsNone(engine._pick_vulkan_device(Path("irodori")))
+            self.assertIsNone(engine._pick_vulkan_device(Path("irodori"), env={}))
+
+    def test_linux_upstream_and_managed_runtime_paths(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from .runtime_paths import select_runtime_binary
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+
+            def select(**env):
+                return select_runtime_binary(env=env, system="linux", root=root)
+
+            bundled = root / "pet_voice/rust_runtime/bin/irodori"
+            self.assertEqual(select(), bundled)
+            managed = select(KONDREAM_IRODORI_VARIANT="vulkan")
+            self.assertEqual(managed.parent.parent, root / ".cache/irodori/runtime")
+            managed.parent.mkdir(parents=True)
+            managed.touch()
+            self.assertEqual(select(), managed)
+            bundled.parent.mkdir(parents=True)
+            bundled.touch()
+            self.assertEqual(select(), bundled)
+            self.assertEqual(select(KONDREAM_IRODORI_VARIANT="vulkan"), managed)
+            cuda = select(IRODORI_BACKEND="cuda")
+            self.assertEqual(cuda.parent.parent, managed.parent.parent)
+            self.assertTrue(cuda.parent.name.endswith("-cuda"))
+            both = select(IRODORI_BACKEND="auto", KONDREAM_IRODORI_VARIANT="both")
+            self.assertTrue(both.parent.name.endswith("-both"))
+            self.assertEqual(select(IRODORI_BACKEND="auto"), bundled if bundled.is_file() else both)
+            both.parent.mkdir(parents=True, exist_ok=True)
+            both.touch()
+            self.assertEqual(select(IRODORI_BACKEND="auto"), both)
+            self.assertEqual(select(IRODORI_BACKEND="cuda", KONDREAM_IRODORI_BIN=str(bundled)), bundled)
 
     def _make_stub_voice(self, tmp_path, *, binary_name, backend, decoder_math, device, budget_mib):
         from . import engine
@@ -1098,7 +1133,7 @@ class EnginePlatformTests(unittest.TestCase):
                 self.returncode = None
 
             def poll(self):
-                return None
+                return self.returncode
 
             def kill(self):
                 self.returncode = -9
@@ -1114,12 +1149,14 @@ class EnginePlatformTests(unittest.TestCase):
             def fake_popen(args, **kwargs):
                 captured["args"] = args
                 captured["env"] = kwargs["env"]
-                captured["preexec_fn"] = kwargs["preexec_fn"]
+                captured["kwargs"] = kwargs
+                captured["preexec_fn"] = kwargs.get("preexec_fn")
                 return FakeProc()
 
             with (
-                patch.object(os, "name", "nt"),
-                patch.object(sys, "platform", "win32"),
+                patch.object(engine, "ROOT", tmp_path),
+                patch.object(engine, "os", wraps=os, name="nt"),
+                patch.object(engine, "sys", wraps=sys, platform="win32"),
                 patch.dict(os.environ, {"PATH": "C:\\Windows"}, clear=True),
                 patch.object(engine, "PORT_PROBE_INITIAL_DELAY_S", 0.0),
                 patch.object(engine, "_is_port_listening", return_value=True),
@@ -1160,8 +1197,9 @@ class EnginePlatformTests(unittest.TestCase):
                 ],
             )
             self.assertNotIn("LD_LIBRARY_PATH", captured["env"])
-            self.assertTrue(captured["env"]["PATH"].startswith(str(binary.parent) + os.pathsep))
+            self.assertEqual(captured["env"]["PATH"], str(binary.parent) + ";C:\\Windows")
             self.assertIsNone(captured["preexec_fn"])
+            self.assertNotIn("preexec_fn", captured["kwargs"])
             mock_job.assert_called_once()
             self.assertTrue(voice.cuda)
             self.assertTrue(voice.accelerator)
@@ -1173,12 +1211,14 @@ class EnginePlatformTests(unittest.TestCase):
             # codec_math updated from /healthz (exact shape from live serve probe).
             captured.clear()
             with (
-                patch.object(os, "name", "posix"),
-                patch.object(sys, "platform", "linux"),
+                patch.object(engine, "ROOT", tmp_path),
+                patch.object(engine, "os", wraps=os, name="posix"),
+                patch.object(engine, "sys", wraps=sys, platform="linux"),
                 patch.dict(os.environ, {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/opt/lib"}, clear=True),
                 patch.object(engine, "PORT_PROBE_INITIAL_DELAY_S", 0.0),
                 patch.object(engine, "_is_port_listening", return_value=True),
                 patch.object(engine, "_make_pdeathsig_preexec", return_value=lambda: None),
+                patch.object(engine, "_get_libc_prctl", return_value=lambda *a: 0),
                 patch.object(engine.Voice, "_free_port", return_value=50124),
                 patch.object(engine.subprocess, "Popen", side_effect=fake_popen),
             ):
@@ -1216,7 +1256,7 @@ class EnginePlatformTests(unittest.TestCase):
                     "--device", "1", "serve", "--bind", "127.0.0.1:50124",
                 ],
             )
-            self.assertEqual(captured["env"]["LD_LIBRARY_PATH"], f"{binary.parent}{os.pathsep}/opt/lib")
+            self.assertEqual(captured["env"]["LD_LIBRARY_PATH"], f"{binary.parent}:/opt/lib")
             self.assertIsNotNone(captured["preexec_fn"])
             self.assertFalse(voice.cuda)
             self.assertTrue(voice.accelerator)
@@ -1227,12 +1267,14 @@ class EnginePlatformTests(unittest.TestCase):
             # Linux auto + budget_mib + empty LD_LIBRARY_PATH; accepts cuda from /healthz.
             captured.clear()
             with (
-                patch.object(os, "name", "posix"),
-                patch.object(sys, "platform", "linux"),
+                patch.object(engine, "ROOT", tmp_path),
+                patch.object(engine, "os", wraps=os, name="posix"),
+                patch.object(engine, "sys", wraps=sys, platform="linux"),
                 patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
                 patch.object(engine, "PORT_PROBE_INITIAL_DELAY_S", 0.0),
                 patch.object(engine, "_is_port_listening", return_value=True),
                 patch.object(engine, "_make_pdeathsig_preexec", return_value=lambda: None),
+                patch.object(engine, "_get_libc_prctl", return_value=lambda *a: 0),
                 patch.object(engine.Voice, "_free_port", return_value=50125),
                 patch.object(engine.subprocess, "Popen", side_effect=fake_popen),
             ):
@@ -1275,12 +1317,14 @@ class EnginePlatformTests(unittest.TestCase):
 
             # Mismatched /healthz backend is rejected and times out cleanly.
             with (
-                patch.object(os, "name", "posix"),
-                patch.object(sys, "platform", "linux"),
+                patch.object(engine, "ROOT", tmp_path),
+                patch.object(engine, "os", wraps=os, name="posix"),
+                patch.object(engine, "sys", wraps=sys, platform="linux"),
                 patch.object(engine, "STARTUP_TIMEOUT", 0.05),
                 patch.object(engine, "PORT_PROBE_INITIAL_DELAY_S", 0.0),
                 patch.object(engine, "_is_port_listening", return_value=True),
                 patch.object(engine, "_make_pdeathsig_preexec", return_value=lambda: None),
+                patch.object(engine, "_get_libc_prctl", return_value=lambda *a: 0),
                 patch.object(engine.Voice, "_free_port", return_value=50126),
                 patch.object(engine.subprocess, "Popen", side_effect=fake_popen),
             ):
@@ -1358,81 +1402,284 @@ class EnginePlatformTests(unittest.TestCase):
         vk_voice._urlopen = boom
         self.assertEqual(vk_voice.trim(), {})
 
-    def test_linux_pdeathsig_kills_child_on_parent_sigkill(self):
+    def test_linux_cuda_tile_arguments(self):
+        import os
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from . import engine
+
+        class FakeProc:
+            pid = 51515
+            returncode = None
+
+            def poll(self):
+                return self.returncode
+
+        for raw, expected in (("", "1024"), ("4096", "4096"), ("2048", "2048"), ("65537", "1024")):
+            with self.subTest(IRODORI_TILE=raw), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                captured = {}
+
+                def fake_popen(args, **kwargs):
+                    captured["args"] = args
+                    captured["kwargs"] = kwargs
+                    return FakeProc()
+
+                voice = self._make_stub_voice(
+                    root, binary_name="irodori", backend="cuda", decoder_math="auto",
+                    device=None, budget_mib=None,
+                )[0]
+                voice.info["status"] = "unstarted"
+                voice._urlopen = lambda *a, **kw: (
+                    b'{"status":"ok","backend":"cuda","dtype":"bf16","codec_math":"tf32","sample_rate":48000}',
+                    {},
+                )
+                env = {"IRODORI_TILE": raw} if raw else {}
+                with (
+                    patch.object(engine, "ROOT", root),
+                    patch.object(engine, "os", wraps=os, name="posix"),
+                    patch.object(engine, "sys", wraps=sys, platform="linux"),
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(engine.signal, "SIGKILL", 9, create=True),
+                    patch.object(engine, "_get_libc_prctl", return_value=lambda *a: 0),
+                    patch.object(engine, "_is_port_listening", return_value=True),
+                    patch.object(engine.time, "sleep"),
+                    patch.object(engine.subprocess, "Popen", side_effect=fake_popen),
+                ):
+                    try:
+                        voice._ensure_started()
+                    finally:
+                        voice._close_log()
+                args = captured["args"]
+                tile_index = args.index("--tile")
+                self.assertEqual(args[tile_index:tile_index + 2], ["--tile", expected])
+                self.assertGreater(tile_index, args.index("--decoder-math"))
+                self.assertLess(tile_index, args.index("serve"))
+                self.assertEqual(voice.info["tile_requested"], expected)
+
+    def test_tile_validation_and_linux_only_default(self):
+        import os
+        from unittest.mock import patch
+        from . import engine
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(engine._configured_tile(system="linux"), "1024")
+            self.assertIsNone(engine._configured_tile(system="win32"))
+        for raw, expected in (("0", "0"), (" 2048 ", "2048"), ("65536", "65536")):
+            with patch.dict(os.environ, {"IRODORI_TILE": raw}, clear=True):
+                self.assertEqual(engine._configured_tile(system="linux"), expected)
+                self.assertEqual(engine._configured_tile(system="win32"), expected)
+        for raw in ("-1", "65537", "abc", "1.5", "１", "9" * 5000):
+            with patch.dict(os.environ, {"IRODORI_TILE": raw}, clear=True):
+                with self.assertLogs(engine.LOG, level="WARNING"):
+                    self.assertEqual(engine._configured_tile(system="linux"), "1024")
+                    self.assertIsNone(engine._configured_tile(system="win32"))
+
+    def test_linux_spawn_uses_one_persistent_thread_and_windows_adds_no_preexec(self):
+        import threading
+        from unittest.mock import patch
+        from . import engine
+
+        calls = []
+        callers = []
+
+        def fake_popen(args, **kwargs):
+            calls.append((threading.get_native_id(), kwargs))
+            return object()
+
+        def caller():
+            callers.append(threading.get_native_id())
+            engine._popen_engine_process(["stub"], system="linux", stdout=-1)
+
+        with (
+            patch.object(engine.subprocess, "Popen", side_effect=fake_popen) as popen,
+            patch.object(engine, "_get_libc_prctl", return_value=lambda *a: 0) as get_prctl,
+            patch.object(engine.signal, "SIGKILL", 9, create=True),
+        ):
+            threads = [threading.Thread(target=caller, daemon=True) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
+            get_prctl.reset_mock()
+            engine._popen_engine_process(["stub"], system="win32", stdout=-1)
+            get_prctl.assert_not_called()
+            error = OSError("mock spawn failure")
+            popen.side_effect = error
+            with self.assertRaises(OSError) as caught:
+                engine._popen_engine_process(["stub"], system="linux")
+            self.assertIs(caught.exception, error)
+            self.assertTrue(engine._SPAWN_THREAD.is_alive())
+
+        self.assertEqual(len(calls), 3)
+        spawn_tid = calls[0][0]
+        self.assertEqual(calls[1][0], spawn_tid)
+        self.assertNotIn(spawn_tid, callers)
+        self.assertTrue(callable(calls[0][1]["preexec_fn"]))
+        self.assertTrue(callable(calls[1][1]["preexec_fn"]))
+        self.assertEqual(calls[2][1], {"stdout": -1})
+
+    def test_pdeathsig_preexec_sets_signal_and_checks_parent_and_spawn_thread(self):
+        from unittest.mock import Mock, patch
+        from . import engine
+
+        cases = ((0, 4242, True, False), (-1, 4242, True, True), (0, 1, True, True), (0, 4242, False, True))
+        for result, ppid, task_exists, should_exit in cases:
+            with self.subTest(result=result, ppid=ppid, task_exists=task_exists):
+                prctl = Mock(return_value=result)
+                with (
+                    patch.object(engine.signal, "SIGKILL", 9, create=True),
+                    patch.object(engine.os, "getppid", return_value=ppid),
+                    patch.object(engine.os.path, "exists", return_value=task_exists) as exists,
+                    patch.object(engine.os, "_exit") as exit_mock,
+                ):
+                    preexec = engine._make_pdeathsig_preexec(
+                        prctl=prctl, parent_pid=4242, parent_tid=4243
+                    )
+                    preexec()
+                prctl.assert_called_once_with(1, 9, 0, 0, 0)
+                if result == 0 and ppid == 4242:
+                    exists.assert_called_once_with("/proc/4242/task/4243")
+                if should_exit:
+                    exit_mock.assert_called_once_with(1)
+                else:
+                    exit_mock.assert_not_called()
+
+
+@unittest.skipUnless(__import__("sys").platform.startswith("linux"), "Linux process semantics only")
+class LinuxEngineProcessTests(unittest.TestCase):
+    def _helper(self, source):
+        from contextlib import contextmanager
+        import ctypes
         import os
         import signal
         import subprocess
         import sys
         import time
         from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from textwrap import dedent
+        from . import engine
 
-        if os.name == "nt" or not sys.platform.startswith("linux"):
-            self.skipTest("PR_SET_PDEATHSIG test is Linux-only")
+        @contextmanager
+        def run():
+            libc_prctl = engine._get_libc_prctl()
+            previous = ctypes.c_int()
 
-        def _is_alive_non_zombie(pid: int) -> bool:
-            stat_path = Path(f"/proc/{pid}/stat")
+            def prctl(option, arg):
+                if libc_prctl(option, arg, 0, 0, 0) != 0:
+                    raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+
+            prctl(37, ctypes.addressof(previous))  # PR_GET_CHILD_SUBREAPER
+            prctl(36, 1)  # PR_SET_CHILD_SUBREAPER: reap an orphan even under a slow PID 1.
+            root = Path(__file__).resolve().parents[1]
+            temp_root = root / ".cache" / "tmp"
+            temp_root.mkdir(parents=True, exist_ok=True)
+            temp = TemporaryDirectory(prefix="pdeathsig-", dir=temp_root)
+            helper = None
             try:
-                text = stat_path.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                return False
-            rparen = text.rfind(")")
-            if rparen == -1 or rparen + 2 >= len(text):
-                return False
-            return text[rparen + 2] != "Z"
+                helper = subprocess.Popen(
+                    [sys.executable, "-B", "-E", "-s", "-c", dedent(source)],
+                    cwd=str(root),
+                    env={
+                        "PATH": os.defpath, "HOME": temp.name, "TMPDIR": temp.name,
+                        "TMP": temp.name, "TEMP": temp.name,
+                        "XDG_CACHE_HOME": temp.name, "XDG_CONFIG_HOME": temp.name,
+                        "XDG_DATA_HOME": temp.name,
+                    },
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                yield helper
+            finally:
+                if helper is not None:
+                    try:
+                        os.killpg(helper.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    if helper.poll() is None:
+                        helper.wait(timeout=5)
+                    deadline = time.monotonic() + 5
+                    while True:
+                        try:
+                            pid, _ = os.waitpid(-helper.pid, os.WNOHANG)
+                        except ChildProcessError:
+                            break
+                        if not pid:
+                            if time.monotonic() >= deadline:
+                                raise AssertionError("test process group did not exit")
+                            time.sleep(0.02)
+                    if helper.stdout:
+                        helper.stdout.close()
+                    if helper.stderr:
+                        helper.stderr.close()
+                temp.cleanup()
+                prctl(36, previous.value)
 
-        repo_root = str(Path(__file__).resolve().parent.parent)
-        helper_code = (
-            "import subprocess, sys, time\n"
-            "from concurrent.futures import ThreadPoolExecutor\n"
-            "from pet_voice.engine import _make_pdeathsig_preexec\n"
-            "def spawn():\n"
-            "    return subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
-            "preexec_fn=_make_pdeathsig_preexec())\n"
-            "pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='voice')\n"
-            "child = pool.submit(spawn).result()\n"
-            "print(child.pid, flush=True)\n"
-            "time.sleep(60)\n"
-        )
-        parent = subprocess.Popen(
-            [sys.executable, "-c", helper_code],
-            cwd=repo_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        child_pid = None
-        try:
-            line = parent.stdout.readline().strip()
-            if not line.isdigit():
-                err = parent.stderr.read() if parent.poll() is not None else "(parent still running)"
-                self.fail(f"unexpected helper stdout={line!r}, stderr={err!r}")
-            child_pid = int(line)
+        return run()
 
-            # (a) Task returned, executor & parent still alive -> child stays alive.
-            time.sleep(0.3)
-            self.assertIsNone(parent.poll())
-            self.assertTrue(_is_alive_non_zombie(child_pid), "child died while parent worker thread stayed alive")
+    def test_child_survives_exit_of_short_lived_caller_thread(self):
+        with self._helper("""
+            import subprocess, sys, threading, time
+            from pet_voice.engine import _popen_engine_process
+            children = []
+            def spawn_from_request_thread():
+                children.append(_popen_engine_process(
+                    [sys.executable, "-B", "-c", "import time; time.sleep(20)"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ))
+            thread = threading.Thread(target=spawn_from_request_thread)
+            thread.start()
+            thread.join(timeout=10)
+            if thread.is_alive() or len(children) != 1:
+                raise RuntimeError("short-lived caller thread did not finish spawning")
+            child = children[0]
+            try:
+                time.sleep(0.5)
+                if child.poll() is not None:
+                    raise RuntimeError("child died when its caller thread exited")
+            finally:
+                child.kill()
+                child.wait(timeout=5)
+        """) as helper:
+            self.assertEqual(helper.wait(timeout=15), 0)
 
-            # (b) SIGKILL parent -> PR_SET_PDEATHSIG kills child promptly.
-            os.kill(parent.pid, signal.SIGKILL)
-            parent.wait(timeout=3)
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and _is_alive_non_zombie(child_pid):
-                time.sleep(0.05)
-            self.assertFalse(_is_alive_non_zombie(child_pid), f"child {child_pid} survived parent SIGKILL")
-        finally:
-            if parent.poll() is None:
-                os.kill(parent.pid, signal.SIGKILL)
-                parent.wait(timeout=3)
-            if child_pid is not None and _is_alive_non_zombie(child_pid):
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if parent.stdout:
-                parent.stdout.close()
-            if parent.stderr:
-                parent.stderr.close()
+    def test_child_is_killed_and_reaped_after_parent_sigkill(self):
+        import os
+        import select
+        import signal
+        import time
+
+        with self._helper("""
+            import subprocess, sys
+            from pet_voice.engine import _popen_engine_process
+            child = _popen_engine_process(
+                [sys.executable, "-B", "-c", "import time; time.sleep(20)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            print(child.pid, flush=True)
+            child.wait(timeout=30)
+        """) as helper:
+            ready, _, _ = select.select([helper.stdout], [], [], 10)
+            self.assertTrue(ready, "outer helper did not report child PID in time")
+            data = os.read(helper.stdout.fileno(), 128).strip()
+            self.assertTrue(data.isdigit(), f"unexpected helper output: {data!r}")
+            child_pid = int(data)
+            helper.kill()
+            self.assertEqual(helper.wait(timeout=5), -signal.SIGKILL)
+            deadline = time.monotonic() + 3
+            while True:
+                pid, status = os.waitpid(child_pid, os.WNOHANG)
+                if pid:
+                    self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                    break
+                self.assertLess(time.monotonic(), deadline, f"child {child_pid} survived parent SIGKILL")
+                time.sleep(0.02)
 
 
 if __name__ == "__main__":

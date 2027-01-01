@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import ssl
+import sys
 import tempfile
 import time
 import urllib.request
@@ -216,6 +217,13 @@ class Updates:
             self.state = {"status": "current"}
             return
         latest = "v" + tag.lstrip("v")
+        if sys.platform.startswith("linux"):
+            self.state = dict(
+                status="manual",
+                latest=latest,
+                message="Linux 版仅提供手动更新，请从发布页下载适合当前发行版的版本。",
+            )
+            return
         dest = self.destination(latest)
         if (dest / "KonDream.exe").is_file() and (dest / "app/pet_voice/web/chat.html").is_file():
             if installed(dest / "app") == latest:
@@ -273,6 +281,8 @@ class Updates:
             self.state.update(status="error", message=msg)
 
     def start(self, action):
+        if sys.platform.startswith("linux") and action == "install":
+            raise HTTPException(409, "Linux 版不支持自动安装更新，请从发布页手动获取适用版本。")
         if self.task and not self.task.done():
             return
         if action == "install":
@@ -290,22 +300,29 @@ def update_router():
     router = APIRouter()
     updates = Updates()
 
+    def payload():
+        result = updates.state.copy()
+        result["platform"] = "linux" if sys.platform.startswith("linux") else "windows" if os.name == "nt" else sys.platform
+        return result
+
     @router.get("/v1/update")
     async def status():
         if updates.state["status"] == "idle":
             updates.start("check")
-        return updates.state.copy()
+        return payload()
 
     @router.post("/v1/update/{action}")
     async def update(action: str, request: Request):
         if request.headers.get("origin") != "http://" + request.headers["host"] or request.headers.get("x-kondream-update") != "1":
             raise HTTPException(403)
+        if action == "open" and sys.platform.startswith("linux"):
+            raise HTTPException(409, "Linux 版没有自动打开安装目录的操作，请从发布页手动更新。")
         if action == "open" and updates.folder:
             os.startfile(updates.folder)
         elif action in ("check", "install"):
             updates.start(action)
         else:
             raise HTTPException(400)
-        return updates.state.copy()
+        return payload()
 
     return router

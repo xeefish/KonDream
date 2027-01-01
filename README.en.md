@@ -40,16 +40,42 @@ The repository does not bundle model weights, Live2D models, the Python environm
 .\.petservice\Scripts\python.exe -m pet_voice.server --chat --open
 ```
 
-### Linux (chat and local voice)
+To run the Windows unit tests from the repository root:
 
-The server, browser chat page and local Vulkan voice run on Linux; the Live2D desktop pet window remains Windows-only. See the [Linux setup guide](docs/linux-voice.md) for the runtime and model files. You need Python 3.12 and `secret-tool` (Arch: `libsecret`, Debian/Ubuntu: `libsecret-tools`) to save API keys.
+```powershell
+.\.petservice\Scripts\python.exe -m unittest discover -s pet_voice -t . -v
+```
+
+### Linux / WSL2 source mode
+
+`./start.sh` opens a local browser UI and chat without initializing voice inference. This mode does not require CUDA, PyTorch, pywebview or Windows WebView2. Use Linux x86-64 with Python 3.12. `--no-open` is the default; `--open` requests browser launch.
+
+For user-supplied Linux Irodori/CUDA runtime setup and its verification limits, see [Linux runtime setup](docs/linux-runtime-setup.md). The changes and validation results are summarized in [Linux port change summary](docs/linux-port-change-summary.md). The upstream Vulkan voice path is documented in the [Linux setup guide](docs/linux-voice.md).
+
+From the repository root, run `setup-linux.sh` to initialize a missing `.petservice`, then install the exact pins in `requirements-linux.txt`. The setup script writes a project-path and random-nonce ownership record only when it creates a new venv; it never overwrites an existing environment. Cleanup keeps environments whose ownership cannot be proven:
 
 ```bash
-python3.12 -m venv .petservice
-.petservice/bin/python -m pip install fastapi uvicorn websockets httpx numpy psutil rich lingua-language-detector==2.1.1 wordfreq==3.1.1 lemminflect==0.2.3
-./start-linux.sh         # start and open the chat page
-./start-linux.sh --stop  # stop
+export HOME="$PWD/.cache/home" TMPDIR="$PWD/.cache/tmp"
+export XDG_CACHE_HOME="$PWD/.cache/xdg" PIP_CACHE_DIR="$PWD/.cache/pip"
+export UV_CACHE_DIR="$PWD/.cache/uv" PYTHONPYCACHEPREFIX="$PWD/.cache/pycache"
+PYTHON_BIN=python3.12 ./setup-linux.sh
+.petservice/bin/python -m pip install --cache-dir "$PIP_CACHE_DIR" -r requirements-linux.txt
+./start.sh --no-open --port 8876
+./start.sh --port 8876 --open
+./stop.sh --port 8876
+./test-linux.sh
+tools/test_cleanup_linux_cache.sh
+./clean-local.sh --dry-run
+./clean-local.sh --confirm
 ```
+
+For voice, install the Irodori runtime and voice assets, then run `./start-linux.sh`. It starts the voice service and opens the chat page. The default backend is Vulkan. Select CUDA with `IRODORI_BACKEND=cuda`; Linux CUDA passes `--tile 1024` by default, with `IRODORI_TILE` accepting integers from 0 through 65536. Use `./start-linux.sh --stop` to stop the voice service. Both launchers use port 8876 by default, so stop the running service before switching modes.
+
+`PYTHON_BIN` selects the setup interpreter, which `setup-linux.sh` checks for Python 3.12 before creating the venv. `./test-linux.sh` discovers all `pet_voice` tests and skips the Windows-only DPAPI test on Linux. The no-voice server writes logs under `.cache/logs/`.
+
+The Linux voice TUI needs a voice-enabled service. The runtime guide shows how to launch it with project-local cache, home and temporary directories. `tools/start_voice_tui.py` selects its service using `PET_VOICE_SERVICE_URL` (default `http://127.0.0.1:8876`); the standalone Rich monitor accepts `--port`. Browser-initiated launch checks for an active Wayland or local X11 socket and an available terminal. If either is missing, the endpoint returns HTTP 409 with a manual command. A successful Linux response (`mode=launch-requested`, `confirmed_open=false`) confirms that the request was sent; the terminal opening remains unconfirmed.
+
+Stop a running service before cleanup. With no argument or with `--dry-run`, `./clean-local.sh` previews cleanup. With `--confirm`, it clears the contents of `.cache/{pip,uv,tmp,xdg,pycache,logs}` directories that pass the project-path checks, then validates `.petservice`. A venv whose ownership cannot be verified is kept; the script may exit with status 1 after cleaning caches and logs. `.cache/home` and other project data are preserved.
 
 ## License and credits
 
