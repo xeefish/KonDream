@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import json
+import math
 import shutil
 import subprocess
 import time
@@ -49,7 +50,20 @@ def poll(conn):
     return dict(status="offline", active=False)
 
 
+def _gpu_number(value: str) -> float | None:
+    value = value.strip()
+    if not value or value.upper() in {"N/A", "NA", "NOT SUPPORTED", "[N/A]"}:
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def gpu_stats(exe):
+    if not exe:
+        return None
     try:
         fields = "utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw"
         out = subprocess.check_output(
@@ -57,12 +71,13 @@ def gpu_stats(exe):
             text=True, stderr=subprocess.DEVNULL, timeout=2,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        load, used, total, temp, watts = (v.strip() for v in out.strip().split(","))
-        return dict(load=float(load), used=float(used), total=float(total),
-                    temp=float(temp), watts=float(watts) if watts.replace(".", "", 1).isdigit() else None)
+        values = [value.strip() for value in out.strip().split(",")]
+        if len(values) != 5:
+            return None
+        load, used, total, temp, watts = (_gpu_number(value) for value in values)
+        return dict(load=load, used=used, total=total, temp=temp, watts=watts)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-
 
 def dot_bar(ratio, width=28, color="#6aa8ff"):
     ratio = max(0.0, min(1.0, float(ratio)))
@@ -141,13 +156,17 @@ def build_status_panel(state, proc_cpu, proc_rss, sys_cpu, mem_used, mem_total, 
         rss_ratio = min(1.0, proc_rss / max(1.0, mem_total * 1024))
         lines.add_row("Worker CPU", dot_bar(min(1.0, proc_cpu / 100.0), 26, "#c084fc"), f"{proc_cpu:5.0f}%", "")
         lines.add_row("Worker RSS", dot_bar(rss_ratio, 26, "#38bdf8"), f"{proc_rss:5.0f}M", "")
-    if gpu:
-        lines.add_row(
-            "GPU 0",
-            dot_bar(gpu["load"] / 100.0, 26, "#34d399"),
-            f"{gpu['used']:4.0f}M",
-            f"{gpu['temp']:.0f}°C",
+    if gpu is not None:
+        load = gpu.get("load")
+        used = gpu.get("used")
+        temperature = gpu.get("temp")
+        load_bar = (
+            dot_bar(load / 100.0, 26, "#34d399")
+            if load is not None else Text("N/A", style="#6b7e9c")
         )
+        used_text = f"{used:4.0f}M" if used is not None else "N/A"
+        temp_text = f"{temperature:.0f}°C" if temperature is not None else "N/A"
+        lines.add_row("GPU 0", load_bar, used_text, temp_text)
 
     p = state.get("progress")
     current = state.get("current")
@@ -253,7 +272,7 @@ def build_history_panel(state):
                  box=box.ROUNDED, border_style=BORDER, padding=(0, 1))
 
 
-def make_layout(state, port, started_at, metrics):
+def make_layout(state, port, started_at, metrics, auto_switch=False):
     layout = Layout()
     layout.split_column(
         Layout(name="header", size=4),
@@ -271,8 +290,9 @@ def make_layout(state, port, started_at, metrics):
     layout["last"].update(build_last_turn_panel(state))
     layout["stages"].update(build_stages_panel(state))
     layout["history"].update(build_history_panel(state))
+    switching = "Rust ↔ CPU 自动切换   " if auto_switch else ""
     layout["footer"].update(
-        Text(" Rust ↔ CPU 自动切换   Ctrl+C 退出监视（不关闭桌宠服务）", style="#6b7e9c")
+        Text(f" {switching}Ctrl+C 退出监视（不关闭桌宠服务）", style="#6b7e9c")
     )
     return layout
 
@@ -320,7 +340,7 @@ def watch(port, once=False, auto_switch=False):
                 state = poll(conn)
                 time.sleep(0.1)
                 gpu = pending.result() if pending else None
-                console.print(make_layout(state, port, started_at, sample_metrics(state, gpu)))
+                console.print(make_layout(state, port, started_at, sample_metrics(state, gpu), auto_switch))
                 return 0
             gpu = None
             metrics = (0.0, None, 0.0, 0.0, 1.0, 0.0, None)
@@ -344,7 +364,7 @@ def watch(port, once=False, auto_switch=False):
                     if now >= next_sys:
                         metrics = sample_metrics(state, gpu)
                         next_sys = now + 0.8
-                    live.update(make_layout(state, port, started_at, metrics), refresh=True)
+                    live.update(make_layout(state, port, started_at, metrics, auto_switch), refresh=True)
                     time.sleep(0.08 if state.get("active") else 0.25 if state.get("status") == "ready" else 0.6)
     except KeyboardInterrupt:
         return 0

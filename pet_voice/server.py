@@ -9,10 +9,15 @@ import logging
 import os
 import re
 import secrets
+import shlex
+import shutil
+import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -42,6 +47,7 @@ from .compact_model import cleanup_compact_safetensors
 from .engine import Voice as RustVoice, prefetch_character_assets
 from .engine_types import CPU_STEPS, DEFAULT_STEPS, ROOT, RUST_STEPS, STEPS, VALID_ENGINES, Interrupted
 from .prefs_store import RuntimePrefs, load_prefs, merge_prefs, save_prefs
+from .runtime_paths import ensure_project_directory
 from .socket_api import voice_socket
 from .turns import (
     EMOTIONS, MAX_SEGMENTS, MAX_TURN, Turn, canonical_tts_pieces, edge_silence, join_pause,
@@ -610,11 +616,206 @@ def encode_event(kind, **data):
     return (json.dumps({"type": kind, **data}, ensure_ascii=False) + "\n").encode()
 
 
+def _open_local_browser(url: str) -> bool:
+    try:
+        opened = webbrowser.open(url)
+    except Exception as exc:
+        print(f"无法自动打开浏览器（{exc}）。请手动访问：{url}", file=sys.stderr, flush=True)
+        return False
+    if not opened:
+        print(f"无法自动打开浏览器。请手动访问：{url}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _path_is_link(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        return bool(is_junction and is_junction())
+    except OSError:
+        return True
+
+
+def _path_without_symlinks(path: Path) -> Path:
+    """Resolve an existing path only after checking each component for links."""
+    absolute = Path(path).absolute()
+    for component in reversed((*absolute.parents, absolute)):
+        if _path_is_link(component):
+            raise RuntimeError(f"Refusing symlink or junction in TUI path: {component}")
+    return absolute.resolve(strict=True)
+
+
+def _checked_project_root(root: Path) -> Path:
+    resolved = _path_without_symlinks(Path(root))
+    if not stat.S_ISDIR(resolved.stat().st_mode):
+        raise RuntimeError(f"TUI project root is not a directory: {resolved}")
+    return resolved
+
+
+def _checked_project_directory(root: Path, relative: str) -> Path:
+    project_root = _checked_project_root(root)
+    candidate = project_root / relative
+    resolved = _path_without_symlinks(candidate)
+    try:
+        resolved.relative_to(project_root)
+    except ValueError as exc:
+        raise RuntimeError(f"TUI directory escapes project root: {candidate}") from exc
+    if not stat.S_ISDIR(resolved.stat().st_mode):
+        raise RuntimeError(f"TUI path is not a directory: {resolved}")
+    return resolved
+
+
+def _checked_project_file(root: Path, relative: str) -> Path:
+    project_root = _checked_project_root(root)
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or any(part in {"", ".", ".."} for part in relative_path.parts):
+        raise RuntimeError(f"Invalid project-relative TUI file: {relative}")
+    parent_rel = str(relative_path.parent)
+    parent = project_root if parent_rel == "." else _checked_project_directory(project_root, parent_rel)
+    candidate = parent / relative_path.name
+    resolved = _path_without_symlinks(candidate)
+    try:
+        resolved.relative_to(project_root)
+    except ValueError as exc:
+        raise RuntimeError(f"TUI script escapes project root: {candidate}") from exc
+    if not stat.S_ISREG(resolved.stat().st_mode):
+        raise RuntimeError(f"TUI script is not a regular file: {resolved}")
+    return resolved
+
+
+def _checked_regular_file(path: Path) -> Path:
+    resolved = _path_without_symlinks(Path(path))
+    if not stat.S_ISREG(resolved.stat().st_mode):
+        raise RuntimeError(f"TUI runtime is not a regular file: {resolved}")
+    return resolved
+
+
+def _linux_tui_environment(root: Path, port: int) -> dict[str, str]:
+    paths = {
+        "home": ".cache/home",
+        "tmp": ".cache/tmp",
+        "logs": ".cache/logs",
+        "uv": ".cache/uv",
+        "pip": ".cache/pip",
+        "xdg_cache": ".cache/xdg-cache",
+        "xdg_config": ".cache/xdg-config",
+        "xdg_data": ".cache/xdg-data",
+        "xdg_state": ".cache/xdg-state",
+        "pycache": ".cache/pycache",
+    }
+    resolved = {
+        name: ensure_project_directory(root, path, create=True)
+        for name, path in paths.items()
+    }
+    if any(path is None for path in resolved.values()):
+        raise RuntimeError("Could not create project-local TUI directories")
+    env = os.environ.copy()
+    env.update(
+        PYTHONUTF8="1",
+        PYTHONPATH=str(root),
+        PET_VOICE_SERVICE_URL=f"http://127.0.0.1:{port}",
+        HOME=str(resolved["home"]),
+        TMPDIR=str(resolved["tmp"]),
+        TMP=str(resolved["tmp"]),
+        TEMP=str(resolved["tmp"]),
+        UV_CACHE_DIR=str(resolved["uv"]),
+        PIP_CACHE_DIR=str(resolved["pip"]),
+        XDG_CACHE_HOME=str(resolved["xdg_cache"]),
+        XDG_CONFIG_HOME=str(resolved["xdg_config"]),
+        XDG_DATA_HOME=str(resolved["xdg_data"]),
+        XDG_STATE_HOME=str(resolved["xdg_state"]),
+        PYTHONPYCACHEPREFIX=str(resolved["pycache"]),
+    )
+    return env
+
+
+def _unix_socket_available(path: Path) -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(0.2)
+            connection.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
+def _linux_graphical_session_available(env: dict[str, str] | None = None) -> bool:
+    env = os.environ if env is None else env
+    wayland = env.get("WAYLAND_DISPLAY", "").strip()
+    runtime_dir = env.get("XDG_RUNTIME_DIR", "").strip()
+    if wayland:
+        path = Path(wayland)
+        if not path.is_absolute() and runtime_dir:
+            path = Path(runtime_dir) / path
+        if path.is_absolute() and _unix_socket_available(path):
+            return True
+
+    display = env.get("DISPLAY", "").strip()
+    if display.startswith(":") or display.startswith("unix:"):
+        number = display.rsplit(":", 1)[-1].split(".", 1)[0]
+        if number.isdecimal():
+            socket_name = f"X{number}"
+            if any(_unix_socket_available(path) for path in (
+                Path("/tmp/.X11-unix") / socket_name,
+                Path("/mnt/wslg/.X11-unix") / socket_name,
+            )):
+                return True
+    return False
+
+
+def _linux_tui_launch(root: Path, port: int):
+    root = _checked_project_root(root)
+    script = _checked_project_file(root, "tools/start_voice_tui.py")
+    env = _linux_tui_environment(root, port)
+    env_keys = (
+        "HOME", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "XDG_CACHE_HOME", "PIP_CACHE_DIR", "UV_CACHE_DIR", "PYTHONPYCACHEPREFIX",
+        "PYTHONPATH", "PYTHONUTF8", "PET_VOICE_SERVICE_URL",
+    )
+    manual_argv = [
+        "env",
+        *(f"{key}={env[key]}" for key in env_keys),
+        sys.executable,
+        "-B",
+        "-X",
+        "utf8",
+        "-u",
+        str(script),
+    ]
+    manual = shlex.join(manual_argv)
+    if not _linux_graphical_session_available():
+        return None, None, manual, "no_graphical_session"
+
+    terminal_prefixes = (
+        ("x-terminal-emulator", ("-e",)),
+        ("gnome-terminal", ("--",)),
+        ("konsole", ("-e",)),
+        ("xterm", ("-e",)),
+        ("kitty", ("--",)),
+        ("alacritty", ("-e",)),
+        ("foot", ("-e",)),
+        ("wezterm", ("start", "--")),
+    )
+    child = [sys.executable, "-B", "-X", "utf8", "-u", str(script)]
+    for name, prefix in terminal_prefixes:
+        executable = shutil.which(name)
+        if executable:
+            return [executable, *prefix, *child], env, manual, None
+    return None, None, manual, "no_terminal"
+
+
 def make_app(
     factory=RustVoice,
     *,
     open_url=None,
     chat_only=False,
+    no_voice: bool = False,
     factories=None,
     initial="rust",
     initial_character: str = DEFAULT_CHARACTER,
@@ -636,14 +837,16 @@ def make_app(
         )
         desk.engine = initial
         desk.character = initial_character
-        desk.phase = "loading"
-        desk.loading = asyncio.create_task(desk.boot())
+        if no_voice:
+            desk.phase = "idle"
+            desk.loading = None
+        else:
+            desk.phase = "loading"
+            desk.loading = asyncio.create_task(desk.boot())
 
         async def open_player():
-            import webbrowser
-
             await asyncio.sleep(0.75)
-            await asyncio.to_thread(webbrowser.open, open_url)
+            await asyncio.to_thread(_open_local_browser, open_url)
 
         browser = asyncio.create_task(open_player()) if open_url else None
         try:
@@ -754,33 +957,91 @@ def make_app(
 
     @app.post("/v1/open-tui")
     async def open_tui(request: Request):
+        if no_voice:
+            raise HTTPException(409, "语音监控在 --no-voice 模式下不可用。")
         client_host = request.client.host if request.client else None
         if client_host not in (None, "127.0.0.1", "::1", "localhost"):
             raise HTTPException(403, "仅允许本机请求打开监控 TUI。")
         port = request.url.port or 8876
-        portable = ROOT / "portable_monitor.py"
-        dev_tui = ROOT / "tools" / "start_voice_tui.py"
-        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-        if portable.is_file():
-            portable_py = ROOT.parent / "runtime" / "python.exe"
-            py_exe = str(portable_py) if portable_py.is_file() else sys.executable
-            cmd = [py_exe, "-E", "-s", "-B", "-X", "utf8", "-u", str(portable), str(port)]
-            env = None
-        elif dev_tui.is_file():
-            cmd = [sys.executable, "-X", "utf8", "-u", str(dev_tui)]
-            env = dict(
-                os.environ,
-                PYTHONUTF8="1",
-                PYTHONPATH=str(ROOT),
-                PET_VOICE_SERVICE_URL=f"http://127.0.0.1:{port}",
-            )
-        else:
-            raise HTTPException(404, "未找到 TUI 监控启动脚本。")
         try:
-            subprocess.Popen(cmd, cwd=ROOT, env=env, creationflags=flags)
+            root = _checked_project_root(ROOT)
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, f"TUI 项目目录不安全或不可用：{exc}") from None
+
+        if _is_windows():
+            try:
+                portable = _checked_project_file(root, "portable_monitor.py")
+            except FileNotFoundError:
+                portable = None
+            try:
+                dev_tui = _checked_project_file(root, "tools/start_voice_tui.py")
+            except FileNotFoundError:
+                dev_tui = None
+            try:
+                state_dir = ensure_project_directory(root, ".cache/xdg-state", create=True)
+                if state_dir is None:
+                    raise RuntimeError("Could not create project-local XDG_STATE_HOME")
+            except (OSError, RuntimeError) as exc:
+                raise HTTPException(409, f"TUI XDG_STATE_HOME 路径不安全或不可用：{exc}") from None
+            env = dict(os.environ, XDG_STATE_HOME=str(state_dir))
+            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+            if portable is not None:
+                portable_py = root.parent / "runtime" / "python.exe"
+                try:
+                    py_exe = str(_checked_regular_file(portable_py))
+                except FileNotFoundError:
+                    py_exe = sys.executable
+                except (OSError, RuntimeError) as exc:
+                    raise HTTPException(409, f"便携 Python 路径不安全或不可用：{exc}") from None
+                cmd = [py_exe, "-E", "-s", "-B", "-X", "utf8", "-u", str(portable), str(port)]
+            elif dev_tui is not None:
+                env.update(
+                    PYTHONUTF8="1",
+                    PYTHONPATH=str(root),
+                    PET_VOICE_SERVICE_URL=f"http://127.0.0.1:{port}",
+                )
+                cmd = [sys.executable, "-B", "-X", "utf8", "-u", str(dev_tui)]
+            else:
+                raise HTTPException(404, "未找到 TUI 监控启动脚本。")
+            try:
+                subprocess.Popen(cmd, cwd=root, env=env, creationflags=flags)
+            except OSError as exc:
+                raise HTTPException(500, f"无法启动监控 TUI：{exc}") from None
+            return {"ok": True}
+
+        try:
+            cmd, env, manual, reason = _linux_tui_launch(root, port)
+        except FileNotFoundError:
+            raise HTTPException(404, "未找到 TUI 监控启动脚本。") from None
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(409, f"TUI 启动路径不安全或不可用：{exc}") from None
+        if cmd is None:
+            messages = {
+                "no_graphical_session": "未检测到可用的图形显示会话。",
+                "no_terminal": "已检测到图形会话，但未找到可用的终端模拟器。",
+            }
+            return JSONResponse(status_code=409, content={
+                "ok": False,
+                "reason": reason,
+                "message": messages.get(reason, "监控 TUI 无法自动启动。"),
+                "manual_command": manual,
+            })
+        try:
+            subprocess.Popen(cmd, cwd=root, env=env)
         except OSError as exc:
-            raise HTTPException(500, f"无法启动监控 TUI：{exc}") from None
-        return {"ok": True}
+            return JSONResponse(status_code=500, content={
+                "ok": False,
+                "reason": "launch_failed",
+                "message": f"无法发起监控 TUI 启动：{exc}",
+                "manual_command": manual,
+            })
+        return {
+            "ok": True,
+            "mode": "launch-requested",
+            "confirmed_open": False,
+            "port": port,
+            "manual_command": manual,
+        }
 
     def _bind_factory(factory, character: str):
         try:
@@ -838,6 +1099,8 @@ def make_app(
         engine: Literal["rust", "cpu"] | None = None,
         character: CharacterId | None = None,
     ):
+        if no_voice:
+            raise HTTPException(409, "语音合成已通过 --no-voice 禁用；请使用支持的语音运行环境。")
         desk = app.state.desk
         async with desk.switch_lock:
             desk._cancel_prewarm()
@@ -1021,7 +1284,8 @@ def make_app(
         else:
             progress = None
         state = dict(
-            service="pet-voice-v1", status=desk.phase, error=desk.error, runtime=desk.info,
+            service="pet-voice-v1", voice_enabled=not no_voice,
+            status=desk.phase, error=desk.error, runtime=desk.info,
             engine=desk.engine, character=desk.character,
             default_steps=desk.default_steps, cache_steps=desk.cache_steps, cached_phrases=list(desk.cache),
             progress=progress, active=desk.active is not None, engines=VALID_ENGINES,
@@ -1110,11 +1374,12 @@ def make_app(
 def main():
     import http.client
     import importlib.util
-    import webbrowser
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default=8876, type=int)
-    parser.add_argument("--chat", action="store_true", help="Start with text chat only")
+    parser.add_argument("--chat", action="store_true", help="Open the chat page")
+    parser.add_argument("--no-voice", action="store_true",
+                        help="Serve web and chat routes without initializing voice inference")
     parser.add_argument("--eager", action="store_true", help="Do not capture CUDA graphs")
     parser.add_argument("--cpu-fast", action="store_true", help="CPU-only oneDNN INT8 inference")
     parser.add_argument("--threads", type=int, choices=range(1, 21), help="CPU inference threads")
@@ -1142,7 +1407,7 @@ def main():
             if conn.getresponse().status != 200:
                 raise SystemExit("Shutdown failed")
         elif args.open:
-            webbrowser.open(url)
+            _open_local_browser(url)
         else:
             print(f"Voice service is already running at {url}")
         return
@@ -1182,6 +1447,7 @@ def main():
         lambda: factories[initial](character=initial_character),
         open_url=url if args.open else None,
         chat_only=args.chat,
+        no_voice=args.no_voice,
         factories=None if args.gpu_backup else factories,
         initial=initial,
         initial_character=initial_character,

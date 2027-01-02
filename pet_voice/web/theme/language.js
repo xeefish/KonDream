@@ -39,6 +39,10 @@
       m[2]+' characters. Selected text and drafts will be sent to '+m[3]+'. About '+m[4]+' requests. Fees may apply.';
     m = value.match(/^发现 (v[\d.]+) · (补丁|完整包) ([\d.]+) MB/);
     if (m) return m[1]+' · '+(m[2]==='补丁'?(ja?'パッチ':'Patch'):(ja?'完全版':'Full package'))+' '+m[3]+' MB '+(ja?'別のフォルダーにインストールします。':'Installs separately. Your current copy is kept.');
+    m = value.match(/^发现 (v[\d.]+)。Linux 版仅提供手动更新，请从发布页下载适合当前发行版的版本。$/);
+    if (m) return ja
+      ? m[1]+' Linux 版は手動更新のみです。配布ページから適合する版を入手してください。'
+      : m[1]+' Linux updates are manual. Get a compatible version from the release page.';
     if (/^发现 v/.test(value)) return value.split('。')[0].replace('发现 ', '') + (ja?' 新版あり。配布ページをご覧ください。':' available. See the release page.');
     if (/^v[\d.]+ 已安装/.test(value)) return value.replace(/已安装。.*?exe。/,ja?'インストール済み。終了後、新しいフォルダーの KonDream.exe を起動してください。':'installed. Close the app and run KonDream.exe from the new folder. ');
     if (/^下载中 /.test(value)) return value.replace('下载中',ja?'ダウンロード中':'Downloading');

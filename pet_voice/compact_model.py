@@ -11,9 +11,58 @@ from pathlib import Path
 from .engine_types import ROOT
 
 _CHUNK_BYTES = 8 * 1024 * 1024
+_EXPANSION_MARKER_SUFFIX = ".kondream-expanded"
+_PARTIAL_MARKER_SUFFIX = ".kondream-managed"
+_EXPANSION_MARKER_PENDING = "KonDream compact model expansion pending v1\n"
 _DEFAULT_FUBUKI_MODEL = (
     ROOT / "outputs" / "fubuki_rust_lora_3000_merged" / "Irodori-TTS-v5-Small" / "model.safetensors"
 )
+
+
+def _ownership_record(path: Path, *, kind: str) -> str:
+    stat = path.stat()
+    return json.dumps({
+        "kind": kind,
+        "device": stat.st_dev,
+        "inode": stat.st_ino,
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }, sort_keys=True) + "\n"
+
+
+def _marker_owns(marker: Path, target: Path, *, kind: str) -> bool:
+    if marker.is_symlink() or not marker.is_file() or not target.is_file():
+        return False
+    try:
+        return json.loads(marker.read_text(encoding="utf-8")) == json.loads(
+            _ownership_record(target, kind=kind)
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _remove_orphaned_expansion_marker(model_path: Path, marker: Path) -> bool:
+    if model_path.exists() or model_path.is_symlink() or marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if (
+        not isinstance(record, dict)
+        or record.get("kind") != "expanded"
+        or any(type(record.get(key)) is not int for key in ("device", "inode", "size", "mtime_ns"))
+    ):
+        return False
+    try:
+        marker.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def _windows_launcher_requested(launcher: str) -> bool:
+    return os.name == "nt" and bool(launcher) and Path(launcher).is_file()
 
 
 def xor_weights(base: Path, other: Path, output: Path) -> str:
@@ -62,13 +111,25 @@ def expand_compact_safetensors(model_path: Path) -> bool:
     """
     if model_path.is_file():
         return False
+    if model_path.is_symlink():
+        raise FileExistsError(f"Refusing symlink at compact model destination: {model_path}")
     compact_path = model_path.parent / "compact.safetensors"
     header_path = model_path.parent / "header.bin"
     if not compact_path.is_file() or not header_path.is_file():
         return False
 
+    expansion_marker = Path(str(model_path) + _EXPANSION_MARKER_SUFFIX)
+    partial_path = model_path.parent / "KonDream.partial"
+    partial_marker = Path(str(partial_path) + _PARTIAL_MARKER_SUFFIX)
+    if expansion_marker.exists() and not model_path.exists():
+        _remove_orphaned_expansion_marker(model_path, expansion_marker)
+    if any(path.exists() or path.is_symlink() for path in (
+        partial_path, partial_marker, expansion_marker,
+    )):
+        raise FileExistsError(f"Refusing to overwrite existing compact expansion data beside {model_path}")
+
     launcher = os.environ.get("KONDREAM_LAUNCHER", "").strip()
-    if launcher and Path(launcher).is_file():
+    if _windows_launcher_requested(launcher):
         try:
             is_default_fubuki = model_path.resolve() == _DEFAULT_FUBUKI_MODEL.resolve()
         except OSError:
@@ -80,6 +141,8 @@ def expand_compact_safetensors(model_path: Path) -> bool:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if model_path.is_file():
+                with expansion_marker.open("x", encoding="utf-8") as marker:
+                    marker.write(_ownership_record(model_path, kind="expanded"))
                 return True
 
     import numpy as np
@@ -92,7 +155,8 @@ def expand_compact_safetensors(model_path: Path) -> bool:
         raise ValueError(f"Corrupted header.bin length: {header_path}")
     orig_header = json.loads(header_bytes[8 : 8 + orig_hlen].decode("utf-8"))
 
-    partial_path = model_path.parent / "KonDream.partial"
+    partial_created = False
+    partial_marker_created = False
     try:
         with compact_path.open("rb") as src:
             comp_hlen = int.from_bytes(src.read(8), "little")
@@ -105,7 +169,11 @@ def expand_compact_safetensors(model_path: Path) -> bool:
             )
             expected_end = orig_items[-1][1]["data_offsets"][1] if orig_items else 0
 
-            with partial_path.open("wb") as dst:
+            with partial_marker.open("x", encoding="utf-8") as marker:
+                marker.write(_EXPANSION_MARKER_PENDING)
+            partial_marker_created = True
+            with partial_path.open("xb") as dst:
+                partial_created = True
                 dst.write(header_bytes)
                 for key, orig_meta in orig_items:
                     if key not in comp_header:
@@ -141,9 +209,20 @@ def expand_compact_safetensors(model_path: Path) -> bool:
                         f"Expanded size mismatch: got {dst.tell()}, expected {len(header_bytes) + expected_end}"
                     )
 
+        partial_marker.write_text(_ownership_record(partial_path, kind="partial"), encoding="utf-8")
+        if model_path.exists() or model_path.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite existing model: {model_path}")
         partial_path.replace(model_path)
+        partial_created = False
+        partial_marker.unlink(missing_ok=True)
+        partial_marker_created = False
+        with expansion_marker.open("x", encoding="utf-8") as marker:
+            marker.write(_ownership_record(model_path, kind="expanded"))
     except BaseException:
-        partial_path.unlink(missing_ok=True)
+        if partial_created:
+            partial_path.unlink(missing_ok=True)
+        if partial_marker_created:
+            partial_marker.unlink(missing_ok=True)
         raise
     return True
 
@@ -158,8 +237,15 @@ def cleanup_compact_safetensors(model_path: Path, *, session_exit: bool = True) 
         return
     if not (model_path.parent / "compact.safetensors").is_file():
         return
-    for target in (model_path, model_path.parent / "KonDream.partial"):
+    expansion_marker = Path(str(model_path) + _EXPANSION_MARKER_SUFFIX)
+    partial_path = model_path.parent / "KonDream.partial"
+    partial_marker = Path(str(partial_path) + _PARTIAL_MARKER_SUFFIX)
+    for target, marker in ((model_path, expansion_marker), (partial_path, partial_marker)):
         try:
+            kind = "expanded" if target == model_path else "partial"
+            if not _marker_owns(marker, target, kind=kind):
+                continue
             target.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
         except OSError:
             pass

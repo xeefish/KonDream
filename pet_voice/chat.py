@@ -40,7 +40,14 @@ from .history_store import (
     save_conversation,
     valid_id,
 )
-from .keystore import delete_key, has_key, load_key, save_key
+from .keystore import (
+    KeyStorageUnavailable,
+    delete_key,
+    load_key,
+    migration_status,
+    save_key,
+    storage_snapshot,
+)
 from .memory_store import (
     MAX_MEMORIES,
     SUMMARY_EVERY_MESSAGES,
@@ -165,17 +172,30 @@ class KeySave(BaseModel):
     key: str = Field(min_length=1, max_length=256)
 
 
+async def _resolve_key(provider: Literal["deepseek", "gemini"], request: Request | None = None) -> str:
+    header = "x-gemini-key" if provider == "gemini" else "x-deepseek-key"
+    env_name = "GEMINI_API_KEY" if provider == "gemini" else "DEEPSEEK_API_KEY"
+    supplied = request.headers.get(header) if request is not None else None
+    configured = supplied or os.getenv(env_name, "")
+    if configured:
+        return configured.strip()
+    return (await asyncio.to_thread(load_key, provider)).strip()
+
+
 @router.get("/chat/config")
 async def config():
     env_ds = bool(os.getenv("DEEPSEEK_API_KEY", "").strip())
     env_gm = bool(os.getenv("GEMINI_API_KEY", "").strip())
-    saved_ds = await asyncio.to_thread(has_key, "deepseek")
-    saved_gm = await asyncio.to_thread(has_key, "gemini")
+    storage, saved_state = await asyncio.to_thread(storage_snapshot)
+    saved = {provider: saved_state[provider] == "present" for provider in ("deepseek", "gemini")}
     return {
-        "configured": env_ds or saved_ds,
-        "providers": {"deepseek": env_ds or saved_ds, "gemini": env_gm or saved_gm},
+        "configured": env_ds or saved["deepseek"],
+        "providers": {"deepseek": env_ds or saved["deepseek"], "gemini": env_gm or saved["gemini"]},
         "env": {"deepseek": env_ds, "gemini": env_gm},
-        "saved": {"deepseek": saved_ds, "gemini": saved_gm},
+        "saved": saved,
+        "saved_state": saved_state,
+        "key_storage": storage,
+        "key_migration": await asyncio.to_thread(migration_status),
     }
 
 
@@ -186,8 +206,13 @@ async def store_key(data: KeySave):
         raise HTTPException(422, "密钥格式不正确。")
     try:
         await asyncio.to_thread(save_key, data.provider, key)
+    except KeyStorageUnavailable:
+        raise HTTPException(
+            503,
+            "系统安全密钥库不可用；密钥不会写入明文文件。可在当前页面会话中使用，或配置环境变量。",
+        ) from None
     except Exception:
-        raise HTTPException(500, "本机加密保存失败。") from None
+        raise HTTPException(500, "本机安全保存失败。") from None
     return {"saved": True}
 
 
@@ -195,9 +220,11 @@ async def store_key(data: KeySave):
 async def remove_key(provider: Literal["deepseek", "gemini"]):
     try:
         await asyncio.to_thread(delete_key, provider)
+    except KeyStorageUnavailable:
+        raise HTTPException(503, "系统安全密钥库不可用；无法确认已清除保存的密钥。") from None
     except Exception:
-        raise HTTPException(500, "删除本机密钥失败。") from None
-    return {"saved": False}
+        raise HTTPException(500, "无法清除已保存的密钥。") from None
+    return {"saved": False, "confirmed": True}
 
 
 class HistoryMessage(BaseModel):
@@ -305,7 +332,7 @@ async def _summarize_messages(
 ) -> str:
     is_gemini = model in GEMINI_MODELS
     if is_gemini:
-        key = (request.headers.get("x-gemini-key") or os.getenv("GEMINI_API_KEY", "") or await asyncio.to_thread(load_key, "gemini")).strip()
+        key = await _resolve_key("gemini", request)
         if not _valid_key(key):
             raise HTTPException(401, "缺少 Gemini API Key。")
         url = GEMINI_URL.format(model=model)
@@ -321,7 +348,7 @@ async def _summarize_messages(
             return parse_gemini_reply(resp, False)["reply"]
         except httpx.HTTPError:
             raise HTTPException(502, "摘要请求网络失败。") from None
-    key = (request.headers.get("x-deepseek-key") or os.getenv("DEEPSEEK_API_KEY", "") or await asyncio.to_thread(load_key, "deepseek")).strip()
+    key = await _resolve_key("deepseek", request)
     if not _valid_key(key):
         raise HTTPException(401, "缺少 DeepSeek API Key。")
     payload = {
@@ -861,7 +888,7 @@ def _history_reply(text):
 
 
 async def _send_gemini(data: Chat, request: Request, bilingual: bool):
-    key = (request.headers.get("x-gemini-key") or os.getenv("GEMINI_API_KEY", "") or await asyncio.to_thread(load_key, "gemini")).strip()
+    key = await _resolve_key("gemini", request)
     if not _valid_key(key):
         raise HTTPException(401, "请在设置中填写有效的 Gemini API Key。")
     persona = _persona(data.character)
@@ -927,7 +954,7 @@ async def send(data: Chat, request: Request):
     bilingual = data.language != "zh"
     if data.model in GEMINI_MODELS:
         return await _send_gemini(data, request, bilingual)
-    key = (request.headers.get("x-deepseek-key") or os.getenv("DEEPSEEK_API_KEY", "") or await asyncio.to_thread(load_key, "deepseek")).strip()
+    key = await _resolve_key("deepseek", request)
     if not _valid_key(key):
         raise HTTPException(401, "请在设置中填写有效的 DeepSeek API Key。")
     persona = _persona(data.character)

@@ -90,8 +90,52 @@
 .\.petservice\Scripts\python.exe -X utf8 -u tools\start_voice_tui.py
 
 # 运行单元测试
-.\.petservice\Scripts\python.exe -m unittest pet_voice.test_voice pet_voice.test_chat pet_voice.test_bgm pet_voice.test_updater -v
+.\.petservice\Scripts\python.exe -m unittest discover -s pet_voice -t . -v
 ```
+
+### Linux / WSL2 源码启动
+
+`./start.sh` 启动本机浏览器与聊天服务，无需初始化语音推理，也无需 CUDA、PyTorch、pywebview 或 Windows WebView2。要求 Linux x86-64 与 Python 3.12。
+
+需要语音时，参照 [Vulkan 指南](docs/linux-voice.md) 或 [CUDA 指南](docs/linux-runtime-setup.md) 安装运行时及语音资源，再执行 `./start-linux.sh` 启动语音服务并打开聊天页。该入口默认使用 Vulkan；设定 `IRODORI_BACKEND=cuda` 可切换为 CUDA。Linux CUDA 默认传入 `--tile 1024`，可用 `IRODORI_TILE`（整数 `0`–`65536`）覆盖。`./start-linux.sh --stop` 停止语音服务。两种启动方式默认使用同一端口 8876，切换前请先停止当前服务。
+
+首次准备环境时，在仓库根目录执行。默认使用 Python 3.12；可用 `PYTHON_BIN` 指定解释器，脚本会在创建 venv 前检查实际版本。`setup-linux.sh` 只会初始化不存在的 `.petservice`；它会为新建 venv 写入包含规范化项目路径和随机 nonce 的所有权记录。已有环境不会被覆盖，无法证明归属的环境会由清理脚本保留。依赖版本及传递依赖均固定在 `requirements-linux.txt`：
+
+```bash
+export HOME="$PWD/.cache/home"
+export TMPDIR="$PWD/.cache/tmp"
+export XDG_CACHE_HOME="$PWD/.cache/xdg"
+export PIP_CACHE_DIR="$PWD/.cache/pip"
+export UV_CACHE_DIR="$PWD/.cache/uv"
+export PYTHONPYCACHEPREFIX="$PWD/.cache/pycache"
+PYTHON_BIN=python3.12 ./setup-linux.sh
+.petservice/bin/python -m pip install --cache-dir "$PIP_CACHE_DIR" -r requirements-linux.txt
+```
+
+启动默认不调用浏览器；可指定端口并请求自动打开。服务在后台运行，日志写入项目内 `.cache/logs/`：
+
+```bash
+./start.sh
+./start.sh --no-open --port 8876
+./start.sh --port 8876 --open
+./stop.sh --port 8876
+./test-linux.sh
+tools/test_cleanup_linux_cache.sh
+./clean-local.sh --dry-run
+./clean-local.sh --confirm
+```
+
+`./test-linux.sh` 自动发现 `pet_voice` 下的单元测试；仅 Windows 可运行的 DPAPI 用例在 Linux 跳过。`start.sh`、`stop.sh` 和 `test-linux.sh` 都用 `.petservice/bin/python`，并将 HOME、临时目录、XDG、pip、uv 与 Python 缓存放在项目 `.cache/`。
+
+Linux 语音监控 TUI 需要启用语音。项目内环境配置及手动启动命令见 [CUDA 指南的 TUI 一节](docs/linux-runtime-setup.md#manual-linux-tui)。`tools/start_voice_tui.py` 通过 `PET_VOICE_SERVICE_URL`（默认 `http://127.0.0.1:8876`）选择服务地址；直接运行 Rich monitor 时可用 `--port`。网页启动会检查本地 Wayland 或 X11 socket 及可用终端。条件不足时返回 HTTP 409 和手动命令。Linux 成功响应表示启动请求已发出（`mode=launch-requested`、`confirmed_open=false`），终端是否打开尚未确认。
+
+清理前先停止运行中的服务；随后清理可重建环境和生成缓存、临时文件及日志：
+
+```bash
+./clean-local.sh --confirm
+```
+
+不带参数或使用 `--dry-run` 时，`clean-local.sh` 只预览、不删除；只有 `--confirm` 才执行清理。使用 `./clean-local.sh --confirm` 时，脚本先清理通过项目路径安全检查的 `.cache/{pip,uv,tmp,xdg,pycache,logs}` 内容，再验证 `.petservice`；若旧 venv 的项目路径、nonce 所有权记录、`pyvenv.cfg` 或可执行的 `bin/python` 无法验证，脚本会报告拒绝并保留 venv，且可能返回状态码 1。此前已清理的缓存和日志不会回滚。`.cache/home` 下的对话历史、偏好和密钥文件，以及其他项目数据均保留。
 
 ---
 
